@@ -135,17 +135,84 @@ Tested via cheap USR-TCP232-24 RS-485 to Ethernet converter from Jinan USR IOT T
  * Stop bits: 1
 
 
- ## Frame format
- ```
- +----+----+-----+-----+-------+-------+-----+----+-------+
- | CC | 64 | <D> | <S> | <CMD> | <LEN> |  <DATA>  | <CRC> |
- +----+----+-----+-----+-------+-------+-----+----+-------+
-      |<----------- HEADER ----------->|
-                                       |<- LEN -->|
-      |<----------------- CRC ------------------->|   
+## Frame format
+
+```text
++----+----+------+-----+-----+-----+------+------+------+-----------+-------+
+| CC | 64 | CTRL | DST | SRC | LEN | TYPE | BANK | FLAG |  PAYLOAD  | CRC16 |
++----+----+------+-----+-----+-----+------+------+------+-----------+-------+
+  0    1     2      3     4     5     6      7      8     9 .. 5+LEN  2 bytes
+     |<-------- HEADER ----------->|<------------ LEN ------------->|
+     |<---------------------------- CRC16 ------------------------->|
 ```
+
+| Field | Size | Description |
+|-------|------|-------------|
+| `CC 64` | 2 B | Frame sync/preamble. `0xCC` is excluded from the CRC; CRC starts at `0x64`. |
+| `CTRL` | 1 B | `0x45` = request / write command / heartbeat; `0x85` = broadcast / ACK response. |
+| `DST` | 1 B | Destination address: `0x0A` = ventilation unit, `0x01` = control panel, `0xFD` = broadcast. |
+| `SRC` | 1 B | Source address (`0x0A` or `0x01`). |
+| `LEN` | 1 B | Length in bytes of `TYPE + BANK + FLAG + PAYLOAD` (excludes header and 2-byte CRC). |
+| `TYPE` | 1 B | Message type ID. Even = write command (`0x01 -> 0x0A`); odd (`even + 1`) = broadcast (`0x0A -> 0xFD`). |
+| `BANK` | 1 B | Settings bank / sub-index (`0x00`, `0x01`, `0x02`). Some config blocks (`0x3D`, `0x45`, `0x47`, `0x49`, `0x4D`) are broadcast for both `0x00` and `0x01`. |
+| `FLAG` | 1 B | Always `0xA0` in broadcasts. In write commands (`0x01 -> 0x0A`), acts as a **field bitmask** indicating which payload byte(s) are being modified. |
+| `PAYLOAD` | `LEN - 3` B | Message-specific data bytes. |
+| `CRC16` | 2 B | Big-endian CRC-16/CCITT-FALSE checksum over bytes `1 .. end-2`. |
+
+## Command vs. broadcast pattern
+
+- **Write command (`0x01 -> 0x0A`, `CTRL=0x45`, even `TYPE`)**: The control panel sends the full payload with `FLAG` set to a bitmask of the changed field(s). For example, in `0x20`, `FLAG=0x08` updates byte 3 (fan speed), and `FLAG=0x81` updates byte 0 (operating mode) and byte 7 (boost timer minutes).
+- **Command ACK (`0x0A -> 0x01`, `CTRL=0x85`, same even `TYPE`)**: The unit echoes `TYPE`, `BANK`, `FLAG`, and status `0x01` (plus updated value bytes for `0x20`).
+- **Broadcast (`0x0A -> 0xFD`, `CTRL=0x85`, odd `TYPE = even + 1`, `FLAG=0xA0`)**: The unit broadcasts current state and configuration to all devices on the bus.
+
+## Broadcast cycle
+
+During normal operation, the unit continuously repeats a 4-frame cadence:
+
+1. `0x73` — Live operating states, flags, and alarms.
+2. `0x71` — Live temperatures, fan RPMs, and heat-recovery efficiency.
+3. One rotating configuration/info block (round-robin across `0x97`, `0x23`, `0x25`, `0xA3`, `0x2B`–`0x89`, `0x21`, `0x75`, etc.).
+4. `0xAA` (`CC 64 45 FD 0A 05 AA 00 00 02 0A`) — Bus heartbeat / sync frame.
+
+## Message types
+
+### Live telemetry & status
+
+| Type | Len | Parsed | Payload layout (`PAYLOAD[i]`) |
+|------|-----|--------|-------------------------------|
+| `0x20` / `0x21` | `0x0B` | Yes (`0x21`) | `[0]` operating mode (`0`=Away, `1`=Home, `2`=Boost), `[1]` unit state, `[2]` display mode, `[3]` fan speed (`1`–`5`, low nibble), `[7]` boost timer (minutes: `0x1E`=30, `0x3C`=60, `0x78`=120, `0x00`=continuous). |
+| `0x71` | `0x13` | Yes | `[0..7]` signed 8-bit temperatures (°C): `T1` outdoor, `T2` supply, `T3` extract, `T4` supply heated, `T5`, `T6`, `T7`, `T8` exhaust; `[8]` CO2; `[9]` humidity; `[10]` supply fan RPM ÷ 10; `[11]` extract fan RPM ÷ 10; `[12]` efficiency (%). |
+| `0x73` | `0x18` | Yes | Bitfields: `[0]` heating/cooling/bypass/freeze/preheat(`0x10`)/chill/preheat-overheat/reheat(`0x80`); `[1]` fireplace/underpressure/boosts/defrost/tf-stop; `[3]` external inputs/filter guard/emergency stop; `[7..8]` alarms & failures; `[10..11]` afterheating values; `[12..13]` supply/extract virtual fan speeds; `[14]` unit status. |
+
+### Unit info & configuration
+
+| Type | Len | Parsed | Description & observed fields |
+|------|-----|--------|-------------------------------|
+| `0x23` / `0x25` | `0x08` | Yes | Supply / extract fan speed curve percentages for steps 1–5 (e.g. `32 3A 46 55 64` = 50, 58, 70, 85, 100%). |
+| `0x2B` / `0x2D` | `0x07` | No | Auxiliary fan speed percentages (e.g. boost/fireplace levels). |
+| `0x2E` / `0x2F` | `0x04` / `0x05` | No | DDC mode (`0x00` = disabled, `0x02` = enabled). |
+| `0x32` / `0x33` | `0x0B` | Yes (`0x33`) | Boost configuration (`[1]`: `0x01` = disabled, `0x02` = enabled). |
+| `0x34`–`0x37` | `0x0B` | Yes (`0x37`) | Reheating and clock configuration (`0x36` `[2]`: `0x02` = clock enabled, `0x01` = disabled). |
+| `0x4C` / `0x4D` | `0x0E` | Yes (`0x4D`, `bank=0x01`) | Reheating setpoint and state: `[0..1]` big-endian uint16 ÷ 10 (°C, e.g. `0x00AA` = 17.0 °C); `[2]` `0x03` = enabled, `0x00` = disabled. |
+| `0x50` / `0x51` | `0x0B` | Yes (`0x51`) | Service reminder interval (`[0]` in months, e.g. `0x06` = 6 months) and sensor fault mask (`[6]`, `0xFF` = sensors 1–8). |
+| `0x54` / `0x55` | `0x07` | Yes (`0x55`) | Unit clock: `[0]` weekday (`0`=Mon .. `6`=Sun), `[1]` hour, `[2]` minute, `[3]` second (all binary integers, e.g. `03 12 0A 0B` = Thu 18:10:11). |
+| `0x61`–`0x67` | `0x0A` | No | Weekly schedule slots (4 blocks). |
+| `0x6E` / `0x6F` | `0x04` | Yes (`0x6F`) | Weekly clock enable (`0x6F` `[0] > 0`). |
+| `0x75` | `0x11` | Yes | Firmware versions: RC = `[1].[2]` (e.g. `01 29` = `1.41`), FST = `[5].[6]` (e.g. `01 45` = `1.69`). |
+| `0x78` / `0x79` | `0x09` | Yes (`0x79`) | Preheating configuration: `[3]` signed 8-bit trigger temperature in °C (e.g. `0xF1` = -15 °C). |
+| `0x81`, `0x83`, `0x85` | `0x07` | Yes (`0x81`) | Temperature limit/range settings (°C): `0x81` `[0..3]` = supply min/max, room min/max. |
+| `0x86` / `0x87` | `0x0B` | Yes (`0x87`) | Service reminder enable (`[1]`: `0x02` = enabled, `0x01` = disabled). |
+| `0x97` | `0x18` | Yes | Unit model string: `[0..7]` null-terminated ASCII (e.g. `57 31 30 30 20 45 43 00` = `"W100 EC"`). |
+| `0xA3` | `0x09` | Yes | Operating mode fan speed steps: `[0]` Away, `[1]` Home, `[2]` Boost (e.g. `01 03 05`). |
+
 ## CRC checksum
 
-CRC-CCITT (0xFFFF)
+- **Algorithm**: CRC-16/CCITT-FALSE (polynomial `0x1021`, initial value `0xFFFF`, no final XOR, MSB-first).
+- **Scope**: All bytes from `0x64` (byte 1) through the last payload byte (excluding leading `0xCC` and trailing 2-byte CRC).
+- **Example**:
+  ```text
+  CC { 64 85 FD 0A 0B 21 01 A0 01 00 00 03 0A 04 00 00 } 8C 17
+       |<---------------- CRC input ----------------->|  CRC
+  ```
 
-https://www.lammertbies.nl/comm/info/crc-calculation.html
+Reference calculator: https://www.lammertbies.nl/comm/info/crc-calculation.html
