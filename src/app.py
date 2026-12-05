@@ -12,9 +12,11 @@ import os
 import socket
 import threading
 import time
+from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
-from typing import Any
+from typing import Any, Callable
 from cacheout import Cache
 from crccheck.crc import Crc16CcittFalse
 
@@ -28,9 +30,13 @@ try:
         Flag,
         Frame,
         MsgType,
+        OperatingMode,
         SYNC_BYTE_1,
         build_claim_address_frame,
+        build_set_boost_frame,
+        build_set_clock_frame,
         build_set_fan_speed_frame,
+        build_set_operating_mode_frame,
         build_token_release_frame,
         describe_control_frame,
         format_frame_header,
@@ -46,14 +52,27 @@ except ImportError:
         Flag,
         Frame,
         MsgType,
+        OperatingMode,
         SYNC_BYTE_1,
         build_claim_address_frame,
+        build_set_boost_frame,
+        build_set_clock_frame,
         build_set_fan_speed_frame,
+        build_set_operating_mode_frame,
         build_token_release_frame,
         describe_control_frame,
         format_frame_header,
         format_value,
     )
+
+
+@dataclass
+class PendingCommand:
+    name: str
+    build_pdu: Callable[[int], bytes]
+    expected_msg_type: int
+    expected_flag_mask: int
+    retries: int = 3
 
 
 class RawRecorder:
@@ -180,8 +199,7 @@ class MyApp:
         self.last_token_time: float = 0.0
         self.token_timeout_seconds: float = 5.0
         self._control_lock = threading.Lock()
-        self.pending_fan_speed: int | None = None
-        self.pending_retries: int = 0
+        self.pending_commands: deque[PendingCommand] = deque()
         self.messageCache = Cache(maxsize=256, ttl=self.config["MSG_THROTTLE_TIME"])
         self.valueCache = Cache(maxsize=256, ttl=self.config["CACHE_TIME"])
         self.messagesForDiff = {}
@@ -238,6 +256,9 @@ class MyApp:
         self.subscribe_to_mqtt_topic("analyzerMode")
         self.subscribe_to_mqtt_topic("recordRawData")
         self.subscribe_to_mqtt_topic("setFanSpeed")
+        self.subscribe_to_mqtt_topic("setOperatingMode")
+        self.subscribe_to_mqtt_topic("setBoost")
+        self.subscribe_to_mqtt_topic("syncClock")
 
     def mqtt_message_received(self, topic: str, message: str) -> None:
         if topic == "analyzerMode":
@@ -248,6 +269,18 @@ class MyApp:
                 self._ensure_raw_recorder()
         elif topic == "setFanSpeed":
             self.request_set_fan_speed(message)
+        elif topic == "setOperatingMode":
+            self.request_set_operating_mode(message)
+        elif topic == "setBoost":
+            self.request_set_boost(message)
+        elif topic == "syncClock":
+            if str(message).strip().lower() in {"yes", "true", "1", "now"}:
+                self.request_sync_clock()
+
+    def _enqueue_command(self, cmd: PendingCommand) -> None:
+        with self._control_lock:
+            self.pending_commands.append(cmd)
+        self.logger.info("Queued %s", cmd.name)
 
     def request_set_fan_speed(self, message: str) -> bool:
         if not self.enable_control:
@@ -264,10 +297,96 @@ class MyApp:
             self.logger.warning("setFanSpeed out of range (1-5): %d", speed)
             return False
 
-        with self._control_lock:
-            self.pending_fan_speed = speed
-            self.pending_retries = 3
-        self.logger.info("Queued setFanSpeed=%d", speed)
+        self._enqueue_command(
+            PendingCommand(
+                name=f"setFanSpeed={speed}",
+                build_pdu=lambda addr, s=speed: build_set_fan_speed_frame(addr, s),
+                expected_msg_type=MsgType.SET_MODE_FAN,
+                expected_flag_mask=Flag.FAN_SPEED,
+            )
+        )
+        return True
+
+    def request_set_operating_mode(self, message: str) -> bool:
+        if not self.enable_control:
+            self.logger.warning(
+                "Ignoring setOperatingMode='%s': ENABLE_CONTROL is False", message
+            )
+            return False
+        raw = str(message).strip().lower()
+        mode_map = {
+            "0": OperatingMode.AWAY,
+            "away": OperatingMode.AWAY,
+            "1": OperatingMode.HOME,
+            "home": OperatingMode.HOME,
+            "2": OperatingMode.BOOST,
+            "boost": OperatingMode.BOOST,
+        }
+        mode = mode_map.get(raw)
+        if mode is None:
+            self.logger.warning("Invalid setOperatingMode value: '%s'", message)
+            return False
+
+        self._enqueue_command(
+            PendingCommand(
+                name=f"setOperatingMode={mode.name}",
+                build_pdu=lambda addr, m=mode: build_set_operating_mode_frame(
+                    addr, m, 0
+                ),
+                expected_msg_type=MsgType.SET_MODE_FAN,
+                expected_flag_mask=0x01,
+            )
+        )
+        return True
+
+    def request_set_boost(self, message: str) -> bool:
+        if not self.enable_control:
+            self.logger.warning(
+                "Ignoring setBoost='%s': ENABLE_CONTROL is False", message
+            )
+            return False
+        raw = str(message).strip().lower()
+        if raw in {"off", "false", "0"}:
+            minutes = 0
+        else:
+            try:
+                minutes = int(raw)
+            except ValueError:
+                self.logger.warning("Invalid setBoost value: '%s'", message)
+                return False
+            if not 0 <= minutes <= 240:
+                self.logger.warning("setBoost out of range (0-240 min): %d", minutes)
+                return False
+
+        self._enqueue_command(
+            PendingCommand(
+                name=f"setBoost={minutes}min",
+                build_pdu=lambda addr, m=minutes: build_set_boost_frame(addr, m),
+                expected_msg_type=MsgType.SET_MODE_FAN,
+                expected_flag_mask=0x01,
+            )
+        )
+        return True
+
+    def request_sync_clock(self, dt: datetime | None = None) -> bool:
+        if not self.enable_control:
+            self.logger.warning("Ignoring syncClock: ENABLE_CONTROL is False")
+            return False
+
+        def _build(addr: int) -> bytes:
+            target = dt if dt is not None else datetime.now()
+            return build_set_clock_frame(
+                addr, target.weekday(), target.hour, target.minute, target.second
+            )
+
+        self._enqueue_command(
+            PendingCommand(
+                name="syncClock",
+                build_pdu=_build,
+                expected_msg_type=MsgType.SET_UNIT_CLOCK,
+                expected_flag_mask=0x0F,
+            )
+        )
         return True
 
     def do_healthy_check(self) -> bool:
@@ -379,42 +498,54 @@ class MyApp:
         # 0xA0 token grant from unit (0A -> <MY_ADDR>)
         if frame.ctrl == Ctrl.REQUEST and frame.msg_type == MsgType.TOKEN_GRANT:
             self.last_token_time = now
-            speed_to_send: int | None = None
+            pdu_to_send: bytes | None = None
             with self._control_lock:
-                if self.pending_fan_speed is not None:
-                    if self.pending_retries > 0:
-                        speed_to_send = self.pending_fan_speed
-                        self.pending_retries -= 1
-                    else:
-                        self.logger.error(
-                            "Failed to set fanSpeed=%d: no ACK received",
-                            self.pending_fan_speed,
-                        )
-                        self.pending_fan_speed = None
+                while self.pending_commands:
+                    cmd = self.pending_commands[0]
+                    if cmd.retries > 0:
+                        cmd.retries -= 1
+                        pdu_to_send = cmd.build_pdu(self.bus_address)
+                        break
+                    self.logger.error("Failed command %s: no ACK received", cmd.name)
+                    self.pending_commands.popleft()
 
-            if speed_to_send is not None:
-                self._send_udp(
-                    build_set_fan_speed_frame(self.bus_address, speed_to_send)
-                )
+            if pdu_to_send is not None:
+                self._send_udp(pdu_to_send)
             else:
                 self._send_udp(build_token_release_frame(self.bus_address))
             return
 
-        # 0x20 ACK from unit (0A -> <MY_ADDR>): flag=0x08, payload=01 01 <SPEED>
+        # Command ACK from unit (0A -> <MY_ADDR>): payload[0] == AckStatus.OK
         if (
             frame.ctrl == Ctrl.RESPONSE
-            and frame.msg_type == MsgType.SET_MODE_FAN
-            and frame.flag == Flag.FAN_SPEED
-            and len(frame.payload) >= 3
+            and len(frame.payload) >= 1
             and frame.payload[0] == AckStatus.OK
         ):
-            confirmed_speed = frame.payload[2] & 0x0F
+            matched_cmd: PendingCommand | None = None
             with self._control_lock:
-                self.pending_fan_speed = None
-                self.pending_retries = 0
-            self.logger.info("Confirmed fanSpeed=%d", confirmed_speed)
-            self.latestValues["fanSpeed"] = confirmed_speed
-            self.publish_value("fanSpeed", confirmed_speed)
+                if (
+                    self.pending_commands
+                    and self.pending_commands[0].expected_msg_type == frame.msg_type
+                    and (frame.flag & self.pending_commands[0].expected_flag_mask) != 0
+                ):
+                    matched_cmd = self.pending_commands.popleft()
+
+            if frame.msg_type == MsgType.SET_MODE_FAN and len(frame.payload) >= 3:
+                confirmed_mode = frame.payload[1]
+                confirmed_speed = frame.payload[2] & 0x0F
+                if matched_cmd is not None:
+                    self.logger.info(
+                        "Confirmed %s (mode=%d, fanSpeed=%d)",
+                        matched_cmd.name,
+                        confirmed_mode,
+                        confirmed_speed,
+                    )
+                self.latestValues["operatingMode"] = confirmed_mode
+                self.latestValues["fanSpeed"] = confirmed_speed
+                self.publish_value("operatingMode", confirmed_mode)
+                self.publish_value("fanSpeed", confirmed_speed)
+            elif matched_cmd is not None:
+                self.logger.info("Confirmed %s", matched_cmd.name)
 
     def publish_value(self, key, value):
         previousvalue = self.valueCache.get(key)

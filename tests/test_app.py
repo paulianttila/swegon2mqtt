@@ -1,6 +1,7 @@
 import logging
 import threading
 import time
+from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
@@ -16,7 +17,10 @@ from src.protocol import (
     OperatingMode,
     PduBuilder,
     build_claim_address_frame,
+    build_set_boost_frame,
+    build_set_clock_frame,
     build_set_fan_speed_frame,
+    build_set_operating_mode_frame,
     build_token_release_frame,
 )
 from src.app import MyApp, MyConfig
@@ -439,10 +443,10 @@ def test_frame_builders_match_captured_packets():
     assert release[:-2] == bytes.fromhex("CC 64 85 0A 01 04 A0 00 00 00")
     assert Crc16CcittFalse.calc(release[1:-2]) == int.from_bytes(release[-2:], "big")
 
-    # Matches messages.txt line 118 (fan speed = 3)
+    # Matches test2.log line 391 (Modbus GW set fan speed = 3, FLAG=0x2C)
     set_speed = build_set_fan_speed_frame(0x01, 3)
     assert set_speed[:-2] == bytes.fromhex(
-        "CC 64 45 0A 01 0B 20 00 08 00 00 01 03 00 00 00 00"
+        "CC 64 45 0A 01 0B 20 00 2C 01 01 01 03 00 00 00 00"
     )
     assert Crc16CcittFalse.calc(set_speed[1:-2]) == int.from_bytes(
         set_speed[-2:], "big"
@@ -508,11 +512,76 @@ def test_set_fan_speed_full_handshake(app):
         0x02, 4
     )
 
-    # 4. Unit ACKs 0x20 -> clears pending command & publishes fanSpeed=4
-    app.handle_data(_with_crc("CC 64 85 02 0A 06 20 00 08 01 01 04"))
-    assert app.pending_fan_speed is None
+    # 4. Unit ACKs 0x20 (FLAG=0x2C) -> clears pending command & publishes fanSpeed=4
+    app.handle_data(_with_crc("CC 64 85 02 0A 06 20 00 2C 01 01 04"))
+    assert len(app.pending_commands) == 0
     assert app._published["fanSpeed"] == 4
 
     # 5. Next 0xA0 token grant with no pending command -> releases token
     app.handle_data(_with_crc("CC 64 45 02 0A 03 A0 00 00"))
     assert mock_sock.sendto.call_args_list[-1][0][0] == build_token_release_frame(0x02)
+
+
+def test_set_operating_mode_and_boost_handshake(app):
+    mock_sock = MagicMock()
+    app.enable_control = True
+    app.udp_socket = mock_sock
+    app.last_udp_addr = ("192.168.1.50", 9999)
+    app.bus_address = 0x02
+    app.last_token_time = 1e12  # prevent timeout
+
+    # Invalid inputs rejected
+    assert app.request_set_operating_mode("turbo") is False
+    assert app.request_set_boost("999") is False
+    assert app.request_set_boost("abc") is False
+
+    # Queue setOperatingMode=away and setBoost=30
+    assert app.request_set_operating_mode("away") is True
+    assert app.request_set_boost("30") is True
+    assert app.request_set_boost("off") is True
+
+    # 1st token -> sends AWAY (mode=0, timer=0)
+    app.handle_data(_with_crc("CC 64 45 02 0A 03 A0 00 00"))
+    assert mock_sock.sendto.call_args_list[-1][0][0] == build_set_operating_mode_frame(
+        0x02, OperatingMode.AWAY, 0
+    )
+    app.handle_data(_with_crc("CC 64 85 02 0A 06 20 00 81 01 00 01"))
+    assert app._published["operatingMode"] == 0
+    assert app._published["fanSpeed"] == 1
+
+    # 2nd token -> sends BOOST 30 min (mode=2, timer=30)
+    app.handle_data(_with_crc("CC 64 45 02 0A 03 A0 00 00"))
+    assert mock_sock.sendto.call_args_list[-1][0][0] == build_set_boost_frame(0x02, 30)
+    app.handle_data(_with_crc("CC 64 85 02 0A 06 20 00 81 01 02 04"))
+    assert app._published["operatingMode"] == 2
+    assert app._published["fanSpeed"] == 4
+
+    # 3rd token -> sends boost off (HOME, mode=1, timer=0)
+    app.handle_data(_with_crc("CC 64 45 02 0A 03 A0 00 00"))
+    assert mock_sock.sendto.call_args_list[-1][0][0] == build_set_boost_frame(0x02, 0)
+    app.handle_data(_with_crc("CC 64 85 02 0A 06 20 00 81 01 01 03"))
+    assert app._published["operatingMode"] == 1
+    assert app._published["fanSpeed"] == 3
+    assert len(app.pending_commands) == 0
+
+
+def test_sync_clock_command_and_ack(app):
+    mock_sock = MagicMock()
+    app.enable_control = True
+    app.udp_socket = mock_sock
+    app.last_udp_addr = ("192.168.1.50", 9999)
+    app.bus_address = 0x02
+    app.last_token_time = 1e12
+
+    fixed_dt = datetime(2026, 12, 5, 16, 35, 10)  # Saturday (weekday=5)
+    assert app.request_sync_clock(fixed_dt) is True
+
+    # Token grant -> sends 0x54 with FLAG=0x0F, weekday=5, 16:35:10
+    app.handle_data(_with_crc("CC 64 45 02 0A 03 A0 00 00"))
+    expected = build_set_clock_frame(0x02, 5, 16, 35, 10)
+    assert expected[:-2] == bytes.fromhex("CC 64 45 0A 02 07 54 00 0F 05 10 23 0A")
+    assert mock_sock.sendto.call_args_list[-1][0][0] == expected
+
+    # Unit ACKs 0x54 -> clears pending command
+    app.handle_data(_with_crc("CC 64 85 02 0A 04 54 00 0F 01"))
+    assert len(app.pending_commands) == 0

@@ -140,8 +140,11 @@ uv sync
 # Run application
 uv run src/app.py
 
-# Send fan speed command over MQTT (requires CFG_ENABLE_CONTROL=True)
-# Topic: <prefix>/setFanSpeed, payload: 1..5
+# Send control commands over MQTT (requires CFG_ENABLE_CONTROL=True)
+# Topic: <prefix>/setFanSpeed      payload: 1..5
+# Topic: <prefix>/setOperatingMode payload: away|home|boost (or 0|1|2)
+# Topic: <prefix>/setBoost         payload: minutes 1..240 (or 0|off to cancel)
+# Topic: <prefix>/syncClock        payload: true|yes|1|now (syncs to system clock)
 
 # Run tests
 uv run pytest -v

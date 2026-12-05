@@ -57,6 +57,7 @@ class MsgType(IntEnum):
     SET_REHEATING = 0x4C
     REHEATING = 0x4D
     SERVICE_CONFIG = 0x51
+    SET_UNIT_CLOCK = 0x54
     UNIT_CLOCK = 0x55
     WEEKLY_CLOCK = 0x6F
     LIVE_TELEMETRY = 0x71
@@ -76,7 +77,15 @@ class ModeFanField(IntEnum):
     UNIT_STATE = 1
     DISPLAY_MODE = 2
     FAN_SPEED = 3
+    OVERRIDE_CLEAR = 5
     BOOST_TIMER = 7
+
+
+class ClockField(IntEnum):
+    WEEKDAY = 0
+    HOUR = 1
+    MINUTE = 2
+    SECOND = 3
 
 
 class Frame(NamedTuple):
@@ -200,8 +209,61 @@ def build_set_fan_speed_frame(addr: int, speed: int) -> bytes:
         PduBuilder(Ctrl.REQUEST, dst=Addr.UNIT, src=addr, msg_type=MsgType.SET_MODE_FAN)
         .with_bank(Bank.USER)
         .with_payload_size(8)
-        .set_byte(ModeFanField.DISPLAY_MODE, 0x01)
+        .set_byte(ModeFanField.OPERATING_MODE, OperatingMode.HOME)
+        .set_byte(ModeFanField.UNIT_STATE, 0x01)
+        .set_field(ModeFanField.DISPLAY_MODE, 0x01)
         .set_field(ModeFanField.FAN_SPEED, speed)
+        .set_field(ModeFanField.OVERRIDE_CLEAR, 0x00)
+        .build()
+    )
+
+
+def build_set_operating_mode_frame(
+    addr: int, mode: int, boost_minutes: int = 0
+) -> bytes:
+    if mode not in {OperatingMode.AWAY, OperatingMode.HOME, OperatingMode.BOOST}:
+        raise ValueError(f"Operating mode must be 0-2, got {mode}")
+    if not 0 <= boost_minutes <= 240:
+        raise ValueError(f"Boost minutes must be 0-240, got {boost_minutes}")
+    return (
+        PduBuilder(Ctrl.REQUEST, dst=Addr.UNIT, src=addr, msg_type=MsgType.SET_MODE_FAN)
+        .with_bank(Bank.USER)
+        .with_payload_size(8)
+        .set_field(ModeFanField.OPERATING_MODE, mode)
+        .set_field(ModeFanField.BOOST_TIMER, boost_minutes)
+        .build()
+    )
+
+
+def build_set_boost_frame(addr: int, minutes: int) -> bytes:
+    if not 0 <= minutes <= 240:
+        raise ValueError(f"Boost minutes must be 0-240, got {minutes}")
+    if minutes == 0:
+        return build_set_operating_mode_frame(addr, OperatingMode.HOME, 0)
+    return build_set_operating_mode_frame(addr, OperatingMode.BOOST, minutes)
+
+
+def build_set_clock_frame(
+    addr: int, weekday: int, hour: int, minute: int, second: int = 0
+) -> bytes:
+    if not 0 <= weekday <= 6:
+        raise ValueError(f"Weekday must be 0-6 (Mon-Sun), got {weekday}")
+    if not 0 <= hour <= 23:
+        raise ValueError(f"Hour must be 0-23, got {hour}")
+    if not 0 <= minute <= 59:
+        raise ValueError(f"Minute must be 0-59, got {minute}")
+    if not 0 <= second <= 59:
+        raise ValueError(f"Second must be 0-59, got {second}")
+    return (
+        PduBuilder(
+            Ctrl.REQUEST, dst=Addr.UNIT, src=addr, msg_type=MsgType.SET_UNIT_CLOCK
+        )
+        .with_bank(Bank.USER)
+        .with_payload_size(4)
+        .set_field(ClockField.WEEKDAY, weekday)
+        .set_field(ClockField.HOUR, hour)
+        .set_field(ClockField.MINUTE, minute)
+        .set_field(ClockField.SECOND, second)
         .build()
     )
 
@@ -362,5 +424,19 @@ def describe_control_frame(frame: Frame) -> str:
                 f"{ctrl_name} ACK={ack} mode={format_mode(frame.payload[1])} "
                 f"fanSpeed={frame.payload[2] & 0x0F}"
             )
+
+    if frame.msg_type == MsgType.SET_UNIT_CLOCK:
+        if frame.ctrl == Ctrl.REQUEST and len(frame.payload) >= 4:
+            day = WEEKDAY_NAMES.get(frame.payload[0], str(frame.payload[0]))
+            return (
+                f"{ctrl_name} [weekday={frame.payload[0]}({day}), "
+                f"time={frame.payload[1]:02d}:{frame.payload[2]:02d}:{frame.payload[3]:02d}]"
+            )
+        if frame.ctrl == Ctrl.RESPONSE and len(frame.payload) >= 1:
+            try:
+                ack = AckStatus(frame.payload[0]).name
+            except ValueError:
+                ack = f"0x{frame.payload[0]:02X}"
+            return f"{ctrl_name} ACK={ack}"
 
     return f"{ctrl_name} ctrl=0x{frame.ctrl:02X} flag=0x{frame.flag:02X}"
