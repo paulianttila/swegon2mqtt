@@ -10,7 +10,7 @@ MQTT explorer screenshot:
 
 ## Environament variables
 
-See commonn environment variables from [MQTT-Framework](https://github.com/paulianttila/MQTT-Framework).
+See common environment variables from [pymqttframework](https://github.com/paulianttila/pymqttframework).
 
 | **Variable**                 | **Default** | **Descrition**                                                                                                |
 |------------------------------|-------------|---------------------------------------------------------------------------------------------------------------|
@@ -18,7 +18,12 @@ See commonn environment variables from [MQTT-Framework](https://github.com/pauli
 | CFG_UDP_PORT                 | 9999        | UDP port to listen.                                                                                           |
 | CFG_MSG_THROTTLE_TIME        | 5           | Message throttle time in seconds. Can be used to limit incoming message parsing.                              |
 | CFG_CACHE_TIME               | 300         | Cache time in seconds for Swegon values. During cache time, values are only updeted to MQTT if value changed. |
-| CFG_ANALYZER_MODE            | False       | Show diff between received messages.                                                                          |
+| CFG_ANALYZER_MODE            | False       | Show diff and decoded values for received messages.                                                           |
+| CFG_RECORD_RAW_DATA          | False       | Record raw RS-485 frames to `CFG_RECORD_FILE` (also toggleable via MQTT topic `recordRawData`).               |
+| CFG_RECORD_FILE              |             | File path for raw frame recording (e.g. `/data/swegon_raw.log`).                                              |
+| CFG_RECORD_CHANGES_ONLY      | False       | Only record frames whose bytes changed compared to the previous frame of the same key.                        |
+| CFG_RECORD_MAX_BYTES         | 10485760    | Maximum capture file size in bytes before rotating (default 10 MB).                                           |
+| CFG_RECORD_BACKUP_COUNT      | 5           | Number of rotated capture files to keep.                                                                      |
 
 
 ### Example data
@@ -102,7 +107,7 @@ version: "3.5"
 services:
   swegon2mqtt:
     container_name: swegon2mqtt
-    image: paulianttila/swegon2mqtt:2.0.0
+    image: paulianttila/swegon2mqtt:3.0.0
     restart: unless-stopped
     environment:
       - CFG_LOG_LEVEL=DEBUG
@@ -120,6 +125,29 @@ services:
       start_period: 5s
       retries: 3
  ```
+
+## Development
+
+Uses [uv](https://docs.astral.sh/uv/) for dependency management:
+
+```bash
+# Install dependencies
+uv sync
+
+# Run application
+uv run src/app.py
+
+# Run tests
+uv run pytest -v
+
+# Record raw UDP frames standalone (no MQTT broker needed)
+uv run src/record.py --port 9999 -o swegon_raw.log --changes-only
+
+# Re-analyze a recorded raw capture file (supports .log, .gz, and messages.txt)
+uv run src/reanalyze.py /data/swegon_raw.log --changes-only --summary
+uv run src/reanalyze.py /data/swegon_raw.log --unsupported-only --changes-only
+uv run src/reanalyze.py /data/swegon_raw.log --type 71 --format json
+```
 
  # Swegon RS-485 Bus and frame format information
 
@@ -180,6 +208,8 @@ During normal operation, the unit continuously repeats a 4-frame cadence:
 
 | Type | Len | Parsed | Payload layout (`PAYLOAD[i]`) |
 |------|-----|--------|-------------------------------|
+| `0x10` (`0A->01`) | `0x13` | Yes | Poll response (no `BANK`/`FLAG` header; data starts right after `TYPE`): 8 big-endian signed 16-bit temperatures in `0.1 °C` (`T1`–`T8`, e.g. `0x0024` = `3.6 °C`). |
+| `0x11` (`0A->01`) | `0x18` | Yes | Poll response (no `BANK`/`FLAG` header; data starts right after `TYPE`): `[0..1]` 24V supply (`u16 ÷ 10`, V); `[10..11]` 5V supply (`u16 ÷ 100`, V); `[14..15]` DCC temperature (`i16`, °C); `[18]` extract fan RPM ÷ 10; `[19]` supply fan RPM ÷ 10; `[22]` HX efficiency (%). |
 | `0x20` / `0x21` | `0x0B` | Yes (`0x21`) | `[0]` operating mode (`0`=Away, `1`=Home, `2`=Boost), `[1]` unit state, `[2]` display mode, `[3]` fan speed (`1`–`5`, low nibble), `[7]` boost timer (minutes: `0x1E`=30, `0x3C`=60, `0x78`=120, `0x00`=continuous). |
 | `0x71` | `0x13` | Yes | `[0..7]` signed 8-bit temperatures (°C): `T1` outdoor, `T2` supply, `T3` extract, `T4` supply heated, `T5`, `T6`, `T7`, `T8` exhaust; `[8]` CO2; `[9]` humidity; `[10]` supply fan RPM ÷ 10; `[11]` extract fan RPM ÷ 10; `[12]` efficiency (%). |
 | `0x73` | `0x18` | Yes | Bitfields: `[0]` heating/cooling/bypass/freeze/preheat(`0x10`)/chill/preheat-overheat/reheat(`0x80`); `[1]` fireplace/underpressure/boosts/defrost/tf-stop; `[3]` external inputs/filter guard/emergency stop; `[7..8]` alarms & failures; `[10..11]` afterheating values; `[12..13]` supply/extract virtual fan speeds; `[14]` unit status. |
@@ -193,6 +223,7 @@ During normal operation, the unit continuously repeats a 4-frame cadence:
 | `0x2E` / `0x2F` | `0x04` / `0x05` | No | DDC mode (`0x00` = disabled, `0x02` = enabled). |
 | `0x32` / `0x33` | `0x0B` | Yes (`0x33`) | Boost configuration (`[1]`: `0x01` = disabled, `0x02` = enabled). |
 | `0x34`–`0x37` | `0x0B` | Yes (`0x37`) | Reheating and clock configuration (`0x36` `[2]`: `0x02` = clock enabled, `0x01` = disabled). |
+| `0x3D` | `0x0A` | Yes (`bank=0x01`) | Summer cooling parameters: `[1]` setpoint (°C), `[2]` outdoor limit (°C), `[3]` indoor limit (°C). |
 | `0x4C` / `0x4D` | `0x0E` | Yes (`0x4D`, `bank=0x01`) | Reheating setpoint and state: `[0..1]` big-endian uint16 ÷ 10 (°C, e.g. `0x00AA` = 17.0 °C); `[2]` `0x03` = enabled, `0x00` = disabled. |
 | `0x50` / `0x51` | `0x0B` | Yes (`0x51`) | Service reminder interval (`[0]` in months, e.g. `0x06` = 6 months) and sensor fault mask (`[6]`, `0xFF` = sensors 1–8). |
 | `0x54` / `0x55` | `0x07` | Yes (`0x55`) | Unit clock: `[0]` weekday (`0`=Mon .. `6`=Sun), `[1]` hour, `[2]` minute, `[3]` second (all binary integers, e.g. `03 12 0A 0B` = Thu 18:10:11). |

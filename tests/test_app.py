@@ -7,7 +7,7 @@ import pytest
 from crccheck.crc import Crc16CcittFalse
 from prometheus_client import CollectorRegistry
 
-from src.app import MyApp
+from src.app import MyApp, MyConfig
 
 
 def _with_crc(hex_without_crc: str) -> bytes:
@@ -38,8 +38,18 @@ def app():
     return instance
 
 
+def test_config_defaults():
+    cfg = MyConfig()
+    assert cfg.APP_NAME == "swegon2mqtt"
+    assert cfg.UDP_PORT == 9999
+    assert cfg.CACHE_TIME == 300
+    assert cfg.MSG_THROTTLE_TIME == 5
+    assert cfg.ANALYZER_MODE is False
+
+
 def test_init_accepts_bool_analyzer_mode(app):
     assert app.analyzer_mode is False
+    assert app.get_version() == "3.0.0"
 
 
 def test_health_check_before_start(app):
@@ -256,3 +266,100 @@ def test_inline_diff_returns_clean_strings(app):
     diff = app.inline_diff("6485FD", "6445FD")
     assert "b'" not in diff
     assert "{8 -> 4}" in diff
+
+
+def test_analyzer_mode_logs_decoded_values_and_changes(app, caplog):
+    app.analyzer_mode = True
+    pkt1 = bytes.fromhex("CC 64 85 FD 0A 0B 21 01 A0 01 00 00 03 0A 04 00 00 8C 17")
+    pkt2 = _with_crc("CC 64 85 FD 0A 0B 21 01 A0 02 00 00 05 0A 04 00 1E")
+
+    with caplog.at_level(logging.ERROR, logger="test_swegon2mqtt"):
+        app.handle_data(pkt1)
+        app.handle_data(pkt2)
+
+    messages = [r.getMessage() for r in caplog.records]
+    value_logs = [m for m in messages if m.startswith("Values (21/01: 0A->FD):")]
+    assert len(value_logs) == 2
+    assert "operatingMode=1" in value_logs[0]
+    assert "fanSpeed=3" in value_logs[0]
+    assert "boostTimer=0" in value_logs[0]
+    assert "{1 -> 2}" in value_logs[1]
+    assert "{3 -> 5}" in value_logs[1]
+    assert "{0 -> 30}" in value_logs[1]
+
+
+def test_parse_msg10_precise_temps(app):
+    # Live capture: T1=3.6, T2=19.5, T3=21.0, T4=19.1, T5=10.3, T6=20.0, T7=2.3, T8=11.6
+    pkt = _with_crc(
+        "CC 64 85 01 0A 13 10 00 24 00 C3 00 D2 00 BF 00 67 00 C8 00 17 00 74 00 00"
+    )
+    app.handle_data(pkt)
+
+    assert app._published["outdoorTempPrecise"] == 3.6
+    assert app._published["supplyTempPrecise"] == 19.5
+    assert app._published["extractTempPrecise"] == 21.0
+    assert app._published["supplyTempHeatedPrecise"] == 19.1
+    assert app._published["t5Precise"] == 10.3
+    assert app._published["t6Precise"] == 20.0
+    assert app._published["t7Precise"] == 2.3
+    assert app._published["t8Precise"] == 11.6
+
+
+def test_parse_msg11_voltages_and_dcc_temp(app):
+    pkt = _with_crc(
+        "CC 64 85 01 0A 18 11 01 19 00 00 00 00 00 00 00 00 "
+        "02 1C 00 00 00 64 00 00 AC AA 05 01 58"
+    )
+    app.handle_data(pkt)
+
+    assert app._published["supply24V"] == 28.1
+    assert app._published["supply5V"] == 5.4
+    assert app._published["dccTemp"] == 100
+
+
+def test_parse_msg3d_summer_cooling(app):
+    # Bank 0x00 ignored, bank 0x01 parsed
+    pkt_bank0 = bytes.fromhex("CC 64 85 FD 0A 0A 3D 00 A0 00 15 0D 01 00 0F 19 0D B5")
+    app.handle_data(pkt_bank0)
+    assert "summerCoolingSetpoint" not in app._published
+
+    pkt_bank1 = bytes.fromhex("CC 64 85 FD 0A 0A 3D 01 A0 00 15 0D 01 00 0F 19 E6 96")
+    app.handle_data(pkt_bank1)
+    assert app._published["summerCoolingSetpoint"] == 21
+    assert app._published["summerCoolingOutdoorLimit"] == 13
+    assert app._published["summerCoolingIndoorLimit"] == 1
+
+
+def test_analyzer_mode_logs_unsupported_and_non_broadcast(app, caplog):
+    app.analyzer_mode = True
+    unsupported = bytes.fromhex("CC 64 85 FD 0A 07 2B 01 A0 46 5A 00 01 2B 51")
+    cmd = _with_crc("CC 64 45 0A 01 0B 20 00 08 00 00 01 03 00 00 00 00")
+
+    with caplog.at_level(logging.ERROR, logger="test_swegon2mqtt"):
+        app.handle_data(unsupported)
+        app.handle_data(cmd)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(
+        "Values (2B/01: 0A->FD): <unsupported> dec=[70, 90, 0, 1]" in m
+        for m in messages
+    )
+    assert any(
+        "Values (20/00: 01->0A): <non-broadcast> ctrl=0x45 flag=0x08" in m
+        for m in messages
+    )
+
+
+def test_get_values_snapshot_and_route_registered(app):
+    pkt21 = bytes.fromhex("CC 64 85 FD 0A 0B 21 01 A0 01 00 00 03 0A 04 00 00 8C 17")
+    pkt97 = bytes.fromhex(
+        "CC 64 85 FD 0A 18 97 02 A0 57 31 30 30 20 45 43 00 16 00 "
+        "00 00 F8 F0 41 00 00 00 00 00 08 42 E5"
+    )
+    app.handle_data(pkt21 + pkt97)
+
+    snapshot = app.get_values()
+    assert snapshot["operatingMode"] == 1
+    assert snapshot["fanSpeed"] == 3
+    assert snapshot["unitModel"] == "W100 EC"
+    app.add_url_rule.assert_called_once_with("/values", view_func=app.get_values)

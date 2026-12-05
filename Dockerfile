@@ -1,22 +1,22 @@
-FROM paulianttila/mqtt-framework:1.1.1
+FROM python:3.11-alpine
 
-ARG DIR=/app
 ARG APP=app.py
-
 ARG USER=app
 ARG GROUP=app
 
-ENV DIR=${DIR}
-ENV APP=${APP}
+RUN mkdir -p /app
+WORKDIR /app
 
-COPY requirements.txt /tmp/
-RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
+COPY pyproject.toml uv.lock /app/
+COPY --from=ghcr.io/astral-sh/uv:0.7.9 /uv /bin/uv
 
-RUN mkdir -p ${DIR}
-WORKDIR ${DIR}
-COPY src ${DIR}
+RUN uv sync --frozen --no-dev
+
+COPY src /app
 
 RUN addgroup -S ${GROUP} && adduser -S ${USER} -G ${GROUP}
 
 USER ${USER}
-CMD python ${DIR}/${APP}
+ENV APP=${APP}
+
+CMD uv run --no-sync ${APP}
