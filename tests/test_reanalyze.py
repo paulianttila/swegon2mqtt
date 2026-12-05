@@ -70,7 +70,7 @@ def test_raw_recorder_all_frames_and_reanalyze(tmp_path):
     output = buf.getvalue()
     assert summary["total_frames"] == 4
     assert summary["crc_errors"] == 0
-    assert "operatingMode={1 -> 2}" in output
+    assert "operatingMode={1(HOME) -> 2(BOOST)}" in output
     assert "fanSpeed={3 -> 5}" in output
     assert "<unsupported> dec=[70, 90, 0, 1]" in output
     assert "--- Summary ---" in output

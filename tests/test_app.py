@@ -7,6 +7,18 @@ import pytest
 from crccheck.crc import Crc16CcittFalse
 from prometheus_client import CollectorRegistry
 
+from src.protocol import (
+    Addr,
+    Bank,
+    Ctrl,
+    ModeFanField,
+    MsgType,
+    OperatingMode,
+    PduBuilder,
+    build_claim_address_frame,
+    build_set_fan_speed_frame,
+    build_token_release_frame,
+)
 from src.app import MyApp, MyConfig
 
 
@@ -295,14 +307,18 @@ def test_analyzer_mode_logs_decoded_values_and_changes(app, caplog):
         app.handle_data(pkt2)
 
     messages = [r.getMessage() for r in caplog.records]
-    value_logs = [m for m in messages if m.startswith("Values (21/01: 0A->FD):")]
+    value_logs = [
+        m
+        for m in messages
+        if m.startswith("Values (MODE_FAN(21)/CONFIG: UNIT->BROADCAST):")
+    ]
     assert len(value_logs) == 2
-    assert "operatingMode=1" in value_logs[0]
+    assert "operatingMode=1(HOME)" in value_logs[0]
     assert "fanSpeed=3" in value_logs[0]
-    assert "boostTimer=0" in value_logs[0]
-    assert "{1 -> 2}" in value_logs[1]
+    assert "boostTimer=0min" in value_logs[0]
+    assert "{1(HOME) -> 2(BOOST)}" in value_logs[1]
     assert "{3 -> 5}" in value_logs[1]
-    assert "{0 -> 30}" in value_logs[1]
+    assert "{0min -> 30min}" in value_logs[1]
 
 
 def test_parse_msg10_precise_temps(app):
@@ -358,11 +374,41 @@ def test_analyzer_mode_logs_unsupported_and_non_broadcast(app, caplog):
 
     messages = [r.getMessage() for r in caplog.records]
     assert any(
-        "Values (2B/01: 0A->FD): <unsupported> dec=[70, 90, 0, 1]" in m
+        "Values (0x2B/CONFIG: UNIT->BROADCAST): <unsupported> dec=[70, 90, 0, 1]" in m
         for m in messages
     )
     assert any(
-        "Values (20/00: 01->0A): <non-broadcast> ctrl=0x45 flag=0x08" in m
+        "Values (SET_MODE_FAN(20)/USER: 0x01->UNIT): REQUEST [FAN_SPEED=3]" in m
+        for m in messages
+    )
+
+
+def test_analyzer_mode_describes_beacon_and_token_frames(app, caplog):
+    app.analyzer_mode = True
+    beacon = _with_crc("CC 64 45 FD 0A 05 AA 00 00 02 0A")
+    claim = build_claim_address_frame(0x02)
+    grant = _with_crc("CC 64 45 02 0A 03 A0 00 00")
+    release = build_token_release_frame(0x02)
+
+    with caplog.at_level(logging.ERROR, logger="test_swegon2mqtt"):
+        app.handle_data(beacon + claim + grant + release)
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(
+        "Values (BEACON(AA)/USER: UNIT->BROADCAST): REQUEST nextAddr=0x02 master=UNIT"
+        in m
+        for m in messages
+    )
+    assert any(
+        "Values (BEACON(AA)/USER: 0x02->UNIT): RESPONSE claimAddr=0x02" in m
+        for m in messages
+    )
+    assert any(
+        "Values (TOKEN_GRANT(A0)/USER: UNIT->0x02): REQUEST tokenGrant" in m
+        for m in messages
+    )
+    assert any(
+        "Values (TOKEN_GRANT(A0)/USER: 0x02->UNIT): RESPONSE tokenRelease" in m
         for m in messages
     )
 
@@ -380,3 +426,93 @@ def test_get_values_snapshot_and_route_registered(app):
     assert snapshot["fanSpeed"] == 3
     assert snapshot["unitModel"] == "W100 EC"
     app.add_url_rule.assert_called_once_with("/values", view_func=app.get_values)
+
+
+def test_frame_builders_match_captured_packets():
+    # Matches test.log line 1136
+    claim = build_claim_address_frame(0x01)
+    assert claim[:-2] == bytes.fromhex("CC 64 85 0A 01 04 AA 00 00 01")
+    assert Crc16CcittFalse.calc(claim[1:-2]) == int.from_bytes(claim[-2:], "big")
+
+    # Matches test.log line 1154
+    release = build_token_release_frame(0x01)
+    assert release[:-2] == bytes.fromhex("CC 64 85 0A 01 04 A0 00 00 00")
+    assert Crc16CcittFalse.calc(release[1:-2]) == int.from_bytes(release[-2:], "big")
+
+    # Matches messages.txt line 118 (fan speed = 3)
+    set_speed = build_set_fan_speed_frame(0x01, 3)
+    assert set_speed[:-2] == bytes.fromhex(
+        "CC 64 45 0A 01 0B 20 00 08 00 00 01 03 00 00 00 00"
+    )
+    assert Crc16CcittFalse.calc(set_speed[1:-2]) == int.from_bytes(
+        set_speed[-2:], "big"
+    )
+
+    with pytest.raises(ValueError):
+        build_set_fan_speed_frame(0x01, 0)
+    with pytest.raises(ValueError):
+        build_set_fan_speed_frame(0x01, 6)
+
+
+def test_pdu_builder_auto_flag_bitmask_matches_boost_capture():
+    # Matches test.log line 1140: boost (mode=2) for 30 min (0x1E) -> FLAG=0x81
+    boost_pdu = (
+        PduBuilder(Ctrl.REQUEST, dst=Addr.UNIT, src=0x01, msg_type=MsgType.SET_MODE_FAN)
+        .with_bank(Bank.USER)
+        .with_payload_size(8)
+        .set_byte(ModeFanField.FAN_SPEED, 3)
+        .set_field(ModeFanField.OPERATING_MODE, OperatingMode.BOOST)
+        .set_field(ModeFanField.BOOST_TIMER, 30)
+        .build()
+    )
+    assert boost_pdu[:-2] == bytes.fromhex(
+        "CC 64 45 0A 01 0B 20 00 81 02 00 00 03 00 00 00 1E"
+    )
+    assert Crc16CcittFalse.calc(boost_pdu[1:-2]) == int.from_bytes(
+        boost_pdu[-2:], "big"
+    )
+
+
+def test_set_fan_speed_disabled_by_default(app):
+    mock_sock = MagicMock()
+    app.udp_socket = mock_sock
+    app.last_udp_addr = ("192.168.1.50", 9999)
+
+    app.mqtt_message_received("setFanSpeed", "4")
+    app.handle_data(_with_crc("CC 64 45 FD 0A 05 AA 00 00 02 0A"))
+
+    assert app.bus_address is None
+    mock_sock.sendto.assert_not_called()
+
+
+def test_set_fan_speed_full_handshake(app):
+    mock_sock = MagicMock()
+    app.enable_control = True
+    app.udp_socket = mock_sock
+    app.last_udp_addr = ("192.168.1.50", 9999)
+
+    # 1. Invalid values rejected
+    assert app.request_set_fan_speed("0") is False
+    assert app.request_set_fan_speed("6") is False
+    assert app.request_set_fan_speed("fast") is False
+
+    # 2. Unit sends 0xAA beacon offering address 0x02 -> app claims 0x02
+    app.handle_data(_with_crc("CC 64 45 FD 0A 05 AA 00 00 02 0A"))
+    assert app.bus_address == 0x02
+    assert mock_sock.sendto.call_args_list[-1][0][0] == build_claim_address_frame(0x02)
+
+    # 3. Queue setFanSpeed=4 and receive 0xA0 token grant -> sends 0x20 write
+    app.mqtt_message_received("setFanSpeed", "4")
+    app.handle_data(_with_crc("CC 64 45 02 0A 03 A0 00 00"))
+    assert mock_sock.sendto.call_args_list[-1][0][0] == build_set_fan_speed_frame(
+        0x02, 4
+    )
+
+    # 4. Unit ACKs 0x20 -> clears pending command & publishes fanSpeed=4
+    app.handle_data(_with_crc("CC 64 85 02 0A 06 20 00 08 01 01 04"))
+    assert app.pending_fan_speed is None
+    assert app._published["fanSpeed"] == 4
+
+    # 5. Next 0xA0 token grant with no pending command -> releases token
+    app.handle_data(_with_crc("CC 64 45 02 0A 03 A0 00 00"))
+    assert mock_sock.sendto.call_args_list[-1][0][0] == build_token_release_frame(0x02)

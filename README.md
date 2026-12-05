@@ -16,6 +16,9 @@ See common environment variables from [pymqttframework](https://github.com/pauli
 |------------------------------|-------------|---------------------------------------------------------------------------------------------------------------|
 | CFG_APP_NAME                 | swegon2mqtt | Name of the app.                                                                                              |
 | CFG_UDP_PORT                 | 9999        | UDP port to listen.                                                                                           |
+| CFG_ENABLE_CONTROL           | False       | Enable RS-485 bus registration (`0xAA`/`0xA0`) and MQTT write commands (e.g. `setFanSpeed`).                  |
+| CFG_UDP_SEND_HOST            |             | Target IP/host for outgoing UDP frames (defaults to source IP of last received UDP packet).                   |
+| CFG_UDP_SEND_PORT            | 0           | Target UDP port for outgoing UDP frames (defaults to source port of last received UDP packet).                |
 | CFG_MSG_THROTTLE_TIME        | 5           | Message throttle time in seconds. Can be used to limit incoming message parsing.                              |
 | CFG_CACHE_TIME               | 300         | Cache time in seconds for Swegon values. During cache time, values are only updeted to MQTT if value changed. |
 | CFG_ANALYZER_MODE            | False       | Show diff and decoded values for received messages.                                                           |
@@ -136,6 +139,9 @@ uv sync
 
 # Run application
 uv run src/app.py
+
+# Send fan speed command over MQTT (requires CFG_ENABLE_CONTROL=True)
+# Topic: <prefix>/setFanSpeed, payload: 1..5
 
 # Run tests
 uv run pytest -v

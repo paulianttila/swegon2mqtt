@@ -6,18 +6,54 @@ from pymqttframework.app import TriggerSource
 from prometheus_client import Counter
 
 import binascii
-import ctypes
 import difflib
 import logging
 import os
 import socket
-import struct
 import threading
+import time
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
-from typing import Any, NamedTuple
+from typing import Any
 from cacheout import Cache
 from crccheck.crc import Crc16CcittFalse
+
+try:
+    from src.parsers import decode_frame, unpack_frame
+    from src.protocol import (
+        AckStatus,
+        Addr,
+        Ctrl,
+        FRAME_SYNC,
+        Flag,
+        Frame,
+        MsgType,
+        SYNC_BYTE_1,
+        build_claim_address_frame,
+        build_set_fan_speed_frame,
+        build_token_release_frame,
+        describe_control_frame,
+        format_frame_header,
+        format_value,
+    )
+except ImportError:
+    from parsers import decode_frame, unpack_frame
+    from protocol import (
+        AckStatus,
+        Addr,
+        Ctrl,
+        FRAME_SYNC,
+        Flag,
+        Frame,
+        MsgType,
+        SYNC_BYTE_1,
+        build_claim_address_frame,
+        build_set_fan_speed_frame,
+        build_token_release_frame,
+        describe_control_frame,
+        format_frame_header,
+        format_value,
+    )
 
 
 class RawRecorder:
@@ -77,37 +113,6 @@ class RawRecorder:
             self._handler.close()
 
 
-class Frame(NamedTuple):
-    first_byte: int
-    ctrl: int
-    dst: int
-    src: int
-    data_len: int
-    msg_type: int
-    bank: int
-    flag: int
-    payload: bytes
-
-    @property
-    def is_poll_response(self) -> bool:
-        return (
-            self.ctrl == 0x85
-            and self.src == 0x0A
-            and self.dst == 0x01
-            and self.msg_type in {0x10, 0x11}
-        )
-
-    @property
-    def raw_body(self) -> bytes:
-        return bytes([self.bank, self.flag]) + self.payload
-
-    @property
-    def key(self) -> str:
-        if self.is_poll_response:
-            return f"{self.msg_type:02X}:--:{self.src:02X}:{self.dst:02X}"
-        return f"{self.msg_type:02X}:{self.bank:02X}:{self.src:02X}:{self.dst:02X}"
-
-
 class MyConfig(Config):
     def __init__(self):
         super().__init__(self.APP_NAME)
@@ -117,6 +122,9 @@ class MyConfig(Config):
     # App specific variables
 
     UDP_PORT = 9999
+    UDP_SEND_HOST = ""
+    UDP_SEND_PORT = 0
+    ENABLE_CONTROL = False
     CACHE_TIME = 300
     MSG_THROTTLE_TIME = 5
     ANALYZER_MODE = False
@@ -144,6 +152,36 @@ class MyApp:
         self.exit = False
 
         self.udp_receiver = None
+        self.udp_socket: socket.socket | None = None
+        self.last_udp_addr: tuple[str, int] | None = None
+        self.enable_control = str(self.config.get("ENABLE_CONTROL", False)).lower() in {
+            "yes",
+            "true",
+            "1",
+        }
+        self.udp_send_host = str(self.config.get("UDP_SEND_HOST", "") or "")
+        self.udp_send_port = int(self.config.get("UDP_SEND_PORT", 0) or 0)
+        self.bus_address: int | None = None
+        self.last_token_time: float = 0.0
+        self.token_timeout_seconds: float = 5.0
+        self._control_lock = threading.Lock()
+        self.pending_fan_speed: int | None = None
+        self.pending_retries: int = 0
+        self.udp_socket: socket.socket | None = None
+        self.last_udp_addr: tuple[str, int] | None = None
+        self.enable_control = str(self.config.get("ENABLE_CONTROL", False)).lower() in {
+            "yes",
+            "true",
+            "1",
+        }
+        self.udp_send_host = str(self.config.get("UDP_SEND_HOST", "") or "")
+        self.udp_send_port = int(self.config.get("UDP_SEND_PORT", 0) or 0)
+        self.bus_address: int | None = None
+        self.last_token_time: float = 0.0
+        self.token_timeout_seconds: float = 5.0
+        self._control_lock = threading.Lock()
+        self.pending_fan_speed: int | None = None
+        self.pending_retries: int = 0
         self.messageCache = Cache(maxsize=256, ttl=self.config["MSG_THROTTLE_TIME"])
         self.valueCache = Cache(maxsize=256, ttl=self.config["CACHE_TIME"])
         self.messagesForDiff = {}
@@ -199,6 +237,7 @@ class MyApp:
     def subscribe_to_mqtt_topics(self) -> None:
         self.subscribe_to_mqtt_topic("analyzerMode")
         self.subscribe_to_mqtt_topic("recordRawData")
+        self.subscribe_to_mqtt_topic("setFanSpeed")
 
     def mqtt_message_received(self, topic: str, message: str) -> None:
         if topic == "analyzerMode":
@@ -207,6 +246,29 @@ class MyApp:
             self.record_raw_data = message.lower() in {"yes", "true", "1"}
             if self.record_raw_data:
                 self._ensure_raw_recorder()
+        elif topic == "setFanSpeed":
+            self.request_set_fan_speed(message)
+
+    def request_set_fan_speed(self, message: str) -> bool:
+        if not self.enable_control:
+            self.logger.warning(
+                "Ignoring setFanSpeed='%s': ENABLE_CONTROL is False", message
+            )
+            return False
+        try:
+            speed = int(str(message).strip())
+        except ValueError:
+            self.logger.warning("Invalid setFanSpeed value: '%s'", message)
+            return False
+        if not 1 <= speed <= 5:
+            self.logger.warning("setFanSpeed out of range (1-5): %d", speed)
+            return False
+
+        with self._control_lock:
+            self.pending_fan_speed = speed
+            self.pending_retries = 3
+        self.logger.info("Queued setFanSpeed=%d", speed)
+        return True
 
     def do_healthy_check(self) -> bool:
         return self.udp_receiver is not None and self.udp_receiver.is_alive()
@@ -226,25 +288,133 @@ class MyApp:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(1.0)
             sock.bind(("0.0.0.0", self.config["UDP_PORT"]))  # nosec
+            self.udp_socket = sock
             self.logger.debug("Waiting data from UDP port %d", self.config["UDP_PORT"])
 
-            while not self.exit:
-                try:
-                    data, addr = sock.recvfrom(1024)  # buffer size is 1024 bytes
-                    self.received_messages_metric.inc()
+            try:
+                while not self.exit:
+                    try:
+                        data, addr = sock.recvfrom(1024)  # buffer size is 1024 bytes
+                        self.last_udp_addr = addr
+                        self.received_messages_metric.inc()
 
-                    if not data:
-                        self.logger.debug("No data")
+                        if not data:
+                            self.logger.debug("No data")
+                            continue
+                        self.handle_data(data)
+                    except socket.timeout:
                         continue
-                    self.handle_data(data)
-                except socket.timeout:
-                    continue
-                except Exception as e:
-                    self.received_messages_errors_metric.inc()
-                    self.logger.error(f"Error occured: {e}")
-                    self.logger.debug(f"Error occured: {e}", exc_info=True)
+                    except Exception as e:
+                        self.received_messages_errors_metric.inc()
+                        self.logger.error(f"Error occured: {e}")
+                        self.logger.debug(f"Error occured: {e}", exc_info=True)
+            finally:
+                self.udp_socket = None
 
         self.logger.debug("UDP receiver stopped")
+
+    def _send_udp(self, frame_bytes: bytes) -> bool:
+        if self.udp_socket is None:
+            return False
+        host = self.udp_send_host or (
+            self.last_udp_addr[0] if self.last_udp_addr else ""
+        )
+        port = self.udp_send_port or (
+            self.last_udp_addr[1] if self.last_udp_addr else 0
+        )
+        if not host or not port:
+            self.logger.warning("Cannot send UDP frame: no target host/port known")
+            return False
+        self.udp_socket.sendto(frame_bytes, (host, port))
+        self.logger.debug(
+            "Sent UDP frame to %s:%d: %s",
+            host,
+            port,
+            binascii.hexlify(frame_bytes).upper().decode("ascii"),
+        )
+        return True
+
+    def handle_bus_control(self, frame: Frame) -> None:
+        if not self.enable_control:
+            return
+
+        now = time.monotonic()
+        if (
+            self.bus_address is not None
+            and (now - self.last_token_time) > self.token_timeout_seconds
+        ):
+            self.logger.warning(
+                "Bus address 0x%02X timed out; will re-register on next 0xAA",
+                self.bus_address,
+            )
+            self.bus_address = None
+
+        # 0xAA beacon from unit (0A -> FD): body = 00 00 <NEXT_ADDR> 0A
+        if (
+            frame.ctrl == Ctrl.REQUEST
+            and frame.src == Addr.UNIT
+            and frame.dst == Addr.BROADCAST
+            and frame.msg_type == MsgType.BEACON
+            and len(frame.payload) >= 2
+            and frame.payload[1] == Addr.UNIT
+        ):
+            if self.bus_address is None:
+                next_addr = frame.payload[0]
+                if 1 <= next_addr <= 0x09:
+                    if self._send_udp(build_claim_address_frame(next_addr)):
+                        self.bus_address = next_addr
+                        self.last_token_time = now
+                        self.logger.info(
+                            "Claimed Swegon RS-485 bus address 0x%02X", next_addr
+                        )
+            return
+
+        if (
+            self.bus_address is None
+            or frame.src != Addr.UNIT
+            or frame.dst != self.bus_address
+        ):
+            return
+
+        # 0xA0 token grant from unit (0A -> <MY_ADDR>)
+        if frame.ctrl == Ctrl.REQUEST and frame.msg_type == MsgType.TOKEN_GRANT:
+            self.last_token_time = now
+            speed_to_send: int | None = None
+            with self._control_lock:
+                if self.pending_fan_speed is not None:
+                    if self.pending_retries > 0:
+                        speed_to_send = self.pending_fan_speed
+                        self.pending_retries -= 1
+                    else:
+                        self.logger.error(
+                            "Failed to set fanSpeed=%d: no ACK received",
+                            self.pending_fan_speed,
+                        )
+                        self.pending_fan_speed = None
+
+            if speed_to_send is not None:
+                self._send_udp(
+                    build_set_fan_speed_frame(self.bus_address, speed_to_send)
+                )
+            else:
+                self._send_udp(build_token_release_frame(self.bus_address))
+            return
+
+        # 0x20 ACK from unit (0A -> <MY_ADDR>): flag=0x08, payload=01 01 <SPEED>
+        if (
+            frame.ctrl == Ctrl.RESPONSE
+            and frame.msg_type == MsgType.SET_MODE_FAN
+            and frame.flag == Flag.FAN_SPEED
+            and len(frame.payload) >= 3
+            and frame.payload[0] == AckStatus.OK
+        ):
+            confirmed_speed = frame.payload[2] & 0x0F
+            with self._control_lock:
+                self.pending_fan_speed = None
+                self.pending_retries = 0
+            self.logger.info("Confirmed fanSpeed=%d", confirmed_speed)
+            self.latestValues["fanSpeed"] = confirmed_speed
+            self.publish_value("fanSpeed", confirmed_speed)
 
     def publish_value(self, key, value):
         previousvalue = self.valueCache.get(key)
@@ -262,23 +432,8 @@ class MyApp:
             self.publish_value_to_mqtt_topic(key, value, False)
             self.valueCache.set(key, value)
 
-    def _unpack_frame(self, msg) -> Frame | None:
-        if len(msg) < 8:
-            self.logger.debug("Message too short: %d bytes", len(msg))
-            return None
-
-        unpackStr = "<BBBBBBBB{0}s".format(len(msg) - 8)
-        self.logger.debug(
-            "unpackStr=%s, msg len=%s, msg type=%s, data=%s",
-            unpackStr,
-            len(msg),
-            type(msg),
-            binascii.hexlify(msg).upper(),
-        )
-        return Frame(*struct.unpack(unpackStr, msg))
-
     def parse_message(self, msg):
-        frame = self._unpack_frame(msg)
+        frame = unpack_frame(msg)
         if frame is None:
             return
 
@@ -303,8 +458,7 @@ class MyApp:
             )
             return
 
-        is_broadcast = frame.dst == 0xFD and frame.flag == 0xA0
-        if not is_broadcast and not frame.is_poll_response:
+        if not frame.is_broadcast and not frame.is_poll_response:
             self.logger.debug(
                 "Skipping non-broadcast message: dst=%02X, flag=%02X",
                 frame.dst,
@@ -316,7 +470,7 @@ class MyApp:
         previousMsg = self.messageCache.get(msgKey, None)
 
         if previousMsg is None:
-            values = self.decode_frame(frame)
+            values = decode_frame(frame)
             if values is not None:
                 self.latestValues.update(values)
                 for key, value in values.items():
@@ -329,324 +483,6 @@ class MyApp:
         else:
             self.logger.debug(f"Skip message parsing for msgKey: {msgKey}")
 
-    def decode_frame(self, frame: Frame) -> dict[str, Any] | None:
-        if frame.is_poll_response:
-            if frame.msg_type == 0x10:
-                return self.parse_msg10(frame.raw_body)
-            if frame.msg_type == 0x11:
-                return self.parse_msg11(frame.raw_body)
-            return None
-        if frame.dst == 0xFD and frame.flag == 0xA0:
-            return self.decode_message(frame.msg_type, frame.bank, frame.payload)
-        return None
-
-    def decode_message(
-        self, msgType: int, bank: int, msgData: bytes
-    ) -> dict[str, Any] | None:
-        if msgType == 0x3D:
-            if bank == 0x01:
-                return self.parse_msg3d(msgData)
-            return None
-        if msgType == 0x4D:
-            if bank == 0x01:
-                return self.parse_msg4d(msgData)
-            return None
-
-        handlers = {
-            0x21: self.parse_msg21,
-            0x23: self.parse_msg23,
-            0x25: self.parse_msg25,
-            0x33: self.parse_msg33,
-            0x37: self.parse_msg37,
-            0x51: self.parse_msg51,
-            0x55: self.parse_msg55,
-            0x6F: self.parse_msg6f,
-            0x71: self.parse_msg71,
-            0x73: self.parse_msg73,
-            0x75: self.parse_msg75,
-            0x79: self.parse_msg79,
-            0x81: self.parse_msg81,
-            0x87: self.parse_msg87,
-            0x97: self.parse_msg97,
-            0xA3: self.parse_msga3,
-        }
-        handler = handlers.get(msgType)
-        if handler:
-            return handler(msgData)
-        return None
-
-    def parse_msg10(self, msg: bytes) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x10, data: {binascii.hexlify(msg).upper()}")
-        if len(msg) < 16:
-            return {}
-        t1, t2, t3, t4, t5, t6, t7, t8 = struct.unpack(">8h", msg[:16])
-        return {
-            "outdoorTempPrecise": t1 / 10.0,
-            "supplyTempPrecise": t2 / 10.0,
-            "extractTempPrecise": t3 / 10.0,
-            "supplyTempHeatedPrecise": t4 / 10.0,
-            "t5Precise": t5 / 10.0,
-            "t6Precise": t6 / 10.0,
-            "t7Precise": t7 / 10.0,
-            "t8Precise": t8 / 10.0,
-        }
-
-    def parse_msg11(self, msg: bytes) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x11, data: {binascii.hexlify(msg).upper()}")
-        if len(msg) < 23:
-            return {}
-        supply_24v = struct.unpack(">H", msg[0:2])[0] / 10.0
-        supply_5v = struct.unpack(">H", msg[10:12])[0] / 100.0
-        dcc_temp = struct.unpack(">h", msg[14:16])[0]
-        return {
-            "supply24V": supply_24v,
-            "supply5V": supply_5v,
-            "dccTemp": dcc_temp,
-        }
-
-    def parse_msg21(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x21, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 8:
-            return {}
-        return {
-            "operatingMode": data[0],
-            "unitState": data[1],
-            "displayMode": data[2],
-            "fanSpeed": data[3] & 0x0F,
-            "boostTimer": data[7],
-        }
-
-    def parse_msg23(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x23, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 5:
-            return {}
-        return {"supplyFanSpeedSteps": ",".join(str(v) for v in data[0:5])}
-
-    def parse_msg25(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x25, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 5:
-            return {}
-        return {"extractFanSpeedSteps": ",".join(str(v) for v in data[0:5])}
-
-    def parse_msg33(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x33, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 2:
-            return {}
-        return {"boostEnabled": data[1] == 0x02}
-
-    def parse_msg37(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x37, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 3:
-            return {}
-        return {"clockEnabled": data[2] == 0x02}
-
-    def parse_msg3d(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x3D, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 4:
-            return {}
-        return {
-            "summerCoolingSetpoint": data[1],
-            "summerCoolingOutdoorLimit": data[2],
-            "summerCoolingIndoorLimit": data[3],
-        }
-
-    def parse_msg4d(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x4D, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 3:
-            return {}
-        return {
-            "reheatingSetpoint": ((data[0] << 8) | data[1]) / 10.0,
-            "reheatingEnabled": data[2] > 0,
-        }
-
-    def parse_msg51(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x51, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 7:
-            return {}
-        return {
-            "serviceReminderIntervalMonths": data[0],
-            "sensorFaultMask": data[6],
-        }
-
-    def parse_msg55(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x55, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 4:
-            return {}
-        return {
-            "unitWeekday": data[0],
-            "unitTime": f"{data[1]:02d}:{data[2]:02d}:{data[3]:02d}",
-        }
-
-    def parse_msg6f(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x6F, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 1:
-            return {}
-        return {"weeklyClockEnabled": data[0] > 0}
-
-    def parse_msg71(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x71, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 13:
-            return {}
-        outdoorTemp = ctypes.c_int8(data[0]).value
-        supplyTemp = ctypes.c_int8(data[1]).value
-        extractTemp = ctypes.c_int8(data[2]).value
-        exhaustTemp = ctypes.c_int8(data[7]).value
-
-        calcSupplyEfficiency = 100
-        calcExtractEfficiency = 100
-
-        if (extractTemp - outdoorTemp) != 0:
-            calcSupplyEfficiency = round(
-                (float(supplyTemp - outdoorTemp) / float(extractTemp - outdoorTemp))
-                * 100
-            )
-            calcExtractEfficiency = round(
-                (float(extractTemp - exhaustTemp) / float(extractTemp - outdoorTemp))
-                * 100
-            )
-
-        calcSupplyEfficiency = min(calcSupplyEfficiency, 100)
-        calcSupplyEfficiency = max(calcSupplyEfficiency, 0)
-
-        calcExtractEfficiency = min(calcExtractEfficiency, 100)
-        calcExtractEfficiency = max(calcExtractEfficiency, 0)
-
-        return {
-            "outdoorTemp": outdoorTemp,
-            "supplyTemp": supplyTemp,
-            "extractTemp": extractTemp,
-            "supplyTempHeated": ctypes.c_int8(data[3]).value,
-            "t5": ctypes.c_int8(data[4]).value,
-            "t6": ctypes.c_int8(data[5]).value,
-            "t7": ctypes.c_int8(data[6]).value,
-            "exhaustTemp": exhaustTemp,
-            "co2": data[8],
-            "humidity": data[9],
-            "supplyFanSpeed": data[10] * 10,
-            "extractFanSpeed": data[11] * 10,
-            "efficiency": data[12],
-            "calcSupplyEfficiency": calcSupplyEfficiency,
-            "calcExtractEfficiency": calcExtractEfficiency,
-        }
-
-    def parse_msg73(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x73, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 15:
-            return {}
-
-        return {
-            "heatingState": (data[0] & 0x01) > 0,
-            "coolingState": (data[0] & 0x02) > 0,
-            "bypassState": (data[0] & 0x04) > 0,
-            "freezeProtectionState": (data[0] & 0x08) > 0,
-            "preheatingState": (data[0] & 0x10) > 0,
-            "chillingState": (data[0] & 0x20) > 0,
-            "preheaterOverheatState": (data[0] & 0x40) > 0,
-            "reheatingState": (data[0] & 0x80) > 0,
-            "fireplaceFunctionState": (data[1] & 0x01) > 0,
-            "underpressureCompensationState": (data[1] & 0x02) > 0,
-            "externalBoostState": (data[1] & 0x04) > 0,
-            "humidityBoostState": (data[1] & 0x08) > 0,
-            "co2BoostState": (data[1] & 0x10) > 0,
-            "defrostingState": (data[1] & 0x20) > 0,
-            "defrostStarterMode": (data[1] & 0x40) > 0,
-            "tfStopState": (data[1] & 0x80) > 0,
-            "externalBoostFunctionState": (data[3] & 0x04) > 0,
-            "externalFireplaceFunctionState": (data[3] & 0x08) > 0,
-            "filterGuardStatus": (data[3] & 0x10) > 0,
-            "irFreezeProtectionStatus": (data[3] & 0x20) > 0,
-            "emergencyStopState": (data[3] & 0x80) > 0,
-            "boostActive": (data[19] & 0x20) > 0 if len(data) > 19 else False,
-            "boostTimeRemaining": data[5],
-            "reheatingFreezingAlarm": (data[7] & 0x01) > 0,
-            "reheatingOverheatAlarm": (data[7] & 0x02) > 0,
-            "irSensorFailure": (data[7] & 0x04) > 0,
-            "supplyFanFailure": (data[7] & 0x08) > 0,
-            "extractFanFailure": (data[7] & 0x10) > 0,
-            "temperatureDeviationFailure": (data[7] & 0x20) > 0,
-            "efficiencyAlarm": (data[8] & 0x01) > 0,
-            "filterGuardAlarm": (data[8] & 0x02) > 0,
-            "serviceReminder": (data[8] & 0x04) > 0,
-            "temperatureFailure": (data[8] & 0x08) > 0,
-            "afterheatingSetpointSupplyAirRegulated": data[10],
-            "afterheatingSetpointRoomRegulated": data[11],
-            "supplyFanVirtualSpeed": data[12],
-            "extractFanVirtualSpeed": data[13],
-            "unitStatus": data[14],
-        }
-
-    def parse_msg75(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x75, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 7:
-            return {}
-        return {
-            "rcVersion": f"{data[1]}.{data[2]}",
-            "fstVersion": f"{data[5]}.{data[6]}",
-        }
-
-    def parse_msg79(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x79, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 4:
-            return {}
-        return {"preheatingSetpoint": ctypes.c_int8(data[3]).value}
-
-    def parse_msg81(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x81, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 4:
-            return {}
-        return {
-            "supplyTempMin": data[0],
-            "supplyTempMax": data[1],
-            "roomTempMin": data[2],
-            "roomTempMax": data[3],
-        }
-
-    def parse_msg87(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x87, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 2:
-            return {}
-        return {"serviceReminderEnabled": data[1] == 0x02}
-
-    def parse_msg97(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0x97, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 8:
-            return {}
-        model = (
-            bytes(data[0:8])
-            .split(b"\x00", 1)[0]
-            .decode("ascii", errors="ignore")
-            .strip()
-        )
-        return {"unitModel": model}
-
-    def parse_msga3(self, msg) -> dict[str, Any]:
-        self.logger.debug(f"Parse message 0xA3, data: {binascii.hexlify(msg).upper()}")
-        data = bytearray(msg)
-        if len(data) < 3:
-            return {}
-        return {
-            "awayFanSpeed": data[0],
-            "homeFanSpeed": data[1],
-            "boostFanSpeed": data[2],
-        }
-
     def handle_data(self, data):
         self.logger.debug(
             "Received data (type=%s): %s", type(data), binascii.hexlify(data).upper()
@@ -655,21 +491,21 @@ class MyApp:
 
         # UDP message might contain multiple short messages
 
-        elements = d.split(b"\xcc\x64")
+        elements = d.split(FRAME_SYNC)
         for msg in elements:
             if len(msg):
-                self.handle_message(bytearray(b"\xcc\x64") + msg)
+                self.handle_message(bytearray(FRAME_SYNC) + msg)
 
     def handle_message(self, data):
         if self.record_raw_data and self.raw_recorder is not None:
             frame_key = None
-            if len(data) > 10 and data[0] == 0xCC:
-                frame = self._unpack_frame(data[1 : len(data) - 2])
+            if len(data) > 10 and data[0] == SYNC_BYTE_1:
+                frame = unpack_frame(data[1 : len(data) - 2])
                 if frame is not None:
                     frame_key = frame.key
             self.raw_recorder.record(data, frame_key)
 
-        if len(data) > 10 and data[0] == 0xCC:
+        if len(data) > 10 and data[0] == SYNC_BYTE_1:
             crcFromMsg = (data[-2] << 8) + data[-1]
 
             # copy payload from second byte to the end without crc checksum
@@ -686,6 +522,10 @@ class MyApp:
                 )
                 if self.analyzer_mode:
                     self.analyze_message(msg)
+                if self.enable_control:
+                    frame = unpack_frame(msg)
+                    if frame is not None:
+                        self.handle_bus_control(frame)
                 self.parse_message(msg)
             elif self.analyzer_mode:
                 self.logger.error(
@@ -715,7 +555,7 @@ class MyApp:
             )
 
     def analyze_message(self, msg):
-        frame = self._unpack_frame(msg)
+        frame = unpack_frame(msg)
         if frame is None:
             return
 
@@ -726,47 +566,29 @@ class MyApp:
 
         p = binascii.hexlify(previousMsg).upper().decode("ascii")
         n = binascii.hexlify(msg).upper().decode("ascii")
-        self.logger.error(
-            "Diff (%02X/%02X: %02X->%02X): %s",
-            frame.msg_type,
-            frame.bank,
-            frame.src,
-            frame.dst,
-            self.inline_diff(p, n),
-        )
+        header = format_frame_header(frame)
+        self.logger.error("Diff (%s): %s", header, self.inline_diff(p, n))
 
-        is_broadcast = frame.dst == 0xFD and frame.flag == 0xA0
-        values = self.decode_frame(frame)
+        values = decode_frame(frame)
         if values is not None:
             previousValues = self.decodedForDiff.get(msgKey)
             self.decodedForDiff[msgKey] = values
             self.logger.error(
-                "Values (%02X/%02X: %02X->%02X): %s",
-                frame.msg_type,
-                frame.bank,
-                frame.src,
-                frame.dst,
+                "Values (%s): %s",
+                header,
                 self._format_decoded_values(previousValues, values),
             )
-        elif is_broadcast:
+        elif frame.is_broadcast:
             self.logger.error(
-                "Values (%02X/%02X: %02X->%02X): <unsupported> dec=%s",
-                frame.msg_type,
-                frame.bank,
-                frame.src,
-                frame.dst,
+                "Values (%s): <unsupported> dec=%s",
+                header,
                 list(frame.payload),
             )
         else:
             self.logger.error(
-                "Values (%02X/%02X: %02X->%02X): "
-                "<non-broadcast> ctrl=0x%02X flag=0x%02X",
-                frame.msg_type,
-                frame.bank,
-                frame.src,
-                frame.dst,
-                frame.ctrl,
-                frame.flag,
+                "Values (%s): %s",
+                header,
+                describe_control_frame(frame),
             )
 
     def _format_decoded_values(
@@ -776,10 +598,12 @@ class MyApp:
         NORMAL = "\033[0;0m"
         parts = []
         for key, value in current.items():
+            curr_str = format_value(key, value)
             if previous is not None and key in previous and previous[key] != value:
-                parts.append(f"{key}={GREEN}{{{previous[key]} -> {value}}}{NORMAL}")
+                prev_str = format_value(key, previous[key])
+                parts.append(f"{key}={GREEN}{{{prev_str} -> {curr_str}}}{NORMAL}")
             else:
-                parts.append(f"{key}={value}")
+                parts.append(f"{key}={curr_str}")
         return ", ".join(parts)
 
     def inline_diff(self, a, b):

@@ -13,9 +13,23 @@ from crccheck.crc import Crc16CcittFalse
 
 try:
     from src.app import MyApp
+    from src.parsers import decode_frame, unpack_frame
+    from src.protocol import (
+        describe_control_frame,
+        format_bank,
+        format_frame_header,
+        format_msg_type,
+    )
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from src.app import MyApp
+    from src.parsers import decode_frame, unpack_frame
+    from src.protocol import (
+        describe_control_frame,
+        format_bank,
+        format_frame_header,
+        format_msg_type,
+    )
 
 
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
@@ -136,12 +150,12 @@ def reanalyze_file(
         else:
             continue
 
-        frame = app._unpack_frame(msg)
+        frame = unpack_frame(msg)
         if frame is None:
             continue
 
-        is_broadcast = frame.dst == 0xFD and frame.flag == 0xA0
-        values = app.decode_frame(frame)
+        is_broadcast = frame.is_broadcast
+        values = decode_frame(frame)
 
         entry = stats[frame.key]
         entry["count"] += 1
@@ -172,7 +186,9 @@ def reanalyze_file(
                 "timestamp": ts,
                 "key": frame.key,
                 "type": f"0x{frame.msg_type:02X}",
+                "type_name": format_msg_type(frame.msg_type),
                 "bank": f"0x{frame.bank:02X}",
+                "bank_name": format_bank(frame),
                 "src": f"0x{frame.src:02X}",
                 "dst": f"0x{frame.dst:02X}",
                 "ctrl": f"0x{frame.ctrl:02X}",
@@ -185,6 +201,7 @@ def reanalyze_file(
             out.write(json.dumps(record) + "\n")
         else:
             prefix = f"[{ts}] " if ts else ""
+            header = format_frame_header(frame)
             prev_hex = (
                 binascii.hexlify(previous_msg).upper().decode("ascii")
                 if previous_msg is not None
@@ -192,29 +209,18 @@ def reanalyze_file(
             )
             curr_hex = binascii.hexlify(msg).upper().decode("ascii")
             diff_str = app.inline_diff(prev_hex, curr_hex)
-            diff_line = (
-                f"{prefix}Diff ({frame.msg_type:02X}/{frame.bank:02X}: "
-                f"{frame.src:02X}->{frame.dst:02X}): {diff_str}"
-            )
+            diff_line = f"{prefix}Diff ({header}): {diff_str}"
 
             if values is not None:
                 val_str = app._format_decoded_values(previous_values, values)
-                val_line = (
-                    f"{prefix}Values ({frame.msg_type:02X}/{frame.bank:02X}: "
-                    f"{frame.src:02X}->{frame.dst:02X}): {val_str}"
-                )
+                val_line = f"{prefix}Values ({header}): {val_str}"
             elif is_broadcast:
                 val_line = (
-                    f"{prefix}Values ({frame.msg_type:02X}/{frame.bank:02X}: "
-                    f"{frame.src:02X}->{frame.dst:02X}): "
+                    f"{prefix}Values ({header}): "
                     f"<unsupported> dec={list(frame.payload)}"
                 )
             else:
-                val_line = (
-                    f"{prefix}Values ({frame.msg_type:02X}/{frame.bank:02X}: "
-                    f"{frame.src:02X}->{frame.dst:02X}): "
-                    f"<non-broadcast> ctrl=0x{frame.ctrl:02X} flag=0x{frame.flag:02X}"
-                )
+                val_line = f"{prefix}Values ({header}): {describe_control_frame(frame)}"
 
             if no_color:
                 diff_line = strip_ansi(diff_line)
