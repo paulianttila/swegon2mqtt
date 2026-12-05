@@ -178,8 +178,8 @@ Tested via cheap USR-TCP232-24 RS-485 to Ethernet converter from Jinan USR IOT T
 |-------|------|-------------|
 | `CC 64` | 2 B | Frame sync/preamble. `0xCC` is excluded from the CRC; CRC starts at `0x64`. |
 | `CTRL` | 1 B | `0x45` = request / write command / heartbeat; `0x85` = broadcast / ACK response. |
-| `DST` | 1 B | Destination address: `0x0A` = ventilation unit, `0x01` = control panel, `0xFD` = broadcast. |
-| `SRC` | 1 B | Source address (`0x0A` or `0x01`). |
+| `DST` | 1 B | Destination address: `0x0A` = ventilation unit (master), `0x01` = first slave device (display panel or Modbus gateway), `0xFD` = broadcast. |
+| `SRC` | 1 B | Source address (`0x0A` or slave address such as `0x01`). |
 | `LEN` | 1 B | Length in bytes of `TYPE + BANK + FLAG + PAYLOAD` (excludes header and 2-byte CRC). |
 | `TYPE` | 1 B | Message type ID. Even = write command (`0x01 -> 0x0A`); odd (`even + 1`) = broadcast (`0x0A -> 0xFD`). |
 | `BANK` | 1 B | Settings bank / sub-index (`0x00`, `0x01`, `0x02`). Some config blocks (`0x3D`, `0x45`, `0x47`, `0x49`, `0x4D`) are broadcast for both `0x00` and `0x01`. |
@@ -193,14 +193,25 @@ Tested via cheap USR-TCP232-24 RS-485 to Ethernet converter from Jinan USR IOT T
 - **Command ACK (`0x0A -> 0x01`, `CTRL=0x85`, same even `TYPE`)**: The unit echoes `TYPE`, `BANK`, `FLAG`, and status `0x01` (plus updated value bytes for `0x20`).
 - **Broadcast (`0x0A -> 0xFD`, `CTRL=0x85`, odd `TYPE = even + 1`, `FLAG=0xA0`)**: The unit broadcasts current state and configuration to all devices on the bus.
 
-## Broadcast cycle
+## Bus arbitration & ~750 ms cycle
 
-During normal operation, the unit continuously repeats a 4-frame cadence:
+The ventilation unit (`0x0A`) is the sole RS-485 bus master and runs a strict half-duplex **~750 ms time-slotted cycle** (~125 ms per broadcast slot) using **token polling (`0xA0`)** so slave devices never collide:
 
-1. `0x73` — Live operating states, flags, and alarms.
-2. `0x71` — Live temperatures, fan RPMs, and heat-recovery efficiency.
-3. One rotating configuration/info block (round-robin across `0x97`, `0x23`, `0x25`, `0xA3`, `0x2B`–`0x89`, `0x21`, `0x75`, etc.).
-4. `0xAA` (`CC 64 45 FD 0A 05 AA 00 00 02 0A`) — Bus heartbeat / sync frame.
+```text
+t +   0 ms : 0A -> FD  0x73  (broadcast: live status flags & alarms)
+t + 125 ms : 0A -> FD  0x71  (broadcast: 1 °C temps, fan RPMs, efficiency)
+t + 250 ms : 0A -> FD  0xXX  (broadcast: 1 of ~40 rotating config/info blocks)
+t + 375 ms : 0A -> FD  0xAA  (sync/discovery beacon: body 00 00 02 0A)
+t + 500 ms : 0A -> 01  0xA0  (token grant to slave 0x01: body 00 00)
+  +   1 ms : 01 -> 0A  0x10 / 0x11 poll (or write command 0x20/0x4C/...)
+  +   1 ms : 0A -> 01  0x10 / 0x11 response (or command ACK)
+t + 750 ms : (cycle repeats)
+```
+
+- **Beacon & dynamic address registration (`0xAA`)**: `0A -> FD` broadcasts `00 00 <NEXT_ADDR> 0A` (`0x01` when no slaves are registered, incrementing to `0x02`, etc. as devices join). A joining device claims `<NEXT_ADDR>` by replying `<NEXT_ADDR> -> 0A` with `CTRL=0x85`, `TYPE=0xAA`, `body=00 00 <NEXT_ADDR>`.
+- **Token grant & idle release (`0xA0`)**: Right after `0xAA`, `0x0A` grants each registered slave a transmit window via `0A -> <ADDR>` (`CTRL=0x45`, `TYPE=0xA0`, `body=00 00`). The slave either sends a poll/write command or releases the token when idle via `<ADDR> -> 0A` (`CTRL=0x85`, `TYPE=0xA0`, `body=00 00 00`).
+- **Modbus gateway polling (`0x10` / `0x11`)**: When the Modbus gateway is registered, it uses every `0xA0` token to alternate between `0x10` (`0.1 °C` temperatures `T1`–`T8`) and `0x11` (`24V`/`5V` supply, DCC temp, fan RPMs, efficiency), or sends a write command (`0x20`, `0x4C`, etc.) when a Modbus register is written.
+- **Display panel**: Reads live telemetry and settings passively from the `0A -> FD` broadcast stream. When woken up, it claims `<NEXT_ADDR>` via `0xAA`, sends write commands (`0x20`, `0x4C`, `0x50`, `0x6E`, etc.) on `0xA0` tokens, and replies `0xA0 (00 00 00)` when idle.
 
 ## Message types
 
@@ -212,7 +223,7 @@ During normal operation, the unit continuously repeats a 4-frame cadence:
 | `0x11` (`0A->01`) | `0x18` | Yes | Poll response (no `BANK`/`FLAG` header; data starts right after `TYPE`): `[0..1]` 24V supply (`u16 ÷ 10`, V); `[10..11]` 5V supply (`u16 ÷ 100`, V); `[14..15]` DCC temperature (`i16`, °C); `[18]` extract fan RPM ÷ 10; `[19]` supply fan RPM ÷ 10; `[22]` HX efficiency (%). |
 | `0x20` / `0x21` | `0x0B` | Yes (`0x21`) | `[0]` operating mode (`0`=Away, `1`=Home, `2`=Boost), `[1]` unit state, `[2]` display mode, `[3]` fan speed (`1`–`5`, low nibble), `[7]` boost timer (minutes: `0x1E`=30, `0x3C`=60, `0x78`=120, `0x00`=continuous). |
 | `0x71` | `0x13` | Yes | `[0..7]` signed 8-bit temperatures (°C): `T1` outdoor, `T2` supply, `T3` extract, `T4` supply heated, `T5`, `T6`, `T7`, `T8` exhaust; `[8]` CO2; `[9]` humidity; `[10]` supply fan RPM ÷ 10; `[11]` extract fan RPM ÷ 10; `[12]` efficiency (%). |
-| `0x73` | `0x18` | Yes | Bitfields: `[0]` heating/cooling/bypass/freeze/preheat(`0x10`)/chill/preheat-overheat/reheat(`0x80`); `[1]` fireplace/underpressure/boosts/defrost/tf-stop; `[3]` external inputs/filter guard/emergency stop; `[7..8]` alarms & failures; `[10..11]` afterheating values; `[12..13]` supply/extract virtual fan speeds; `[14]` unit status. |
+| `0x73` | `0x18` | Yes | Bitfields: `[0]` heating/cooling/bypass/freeze/preheat(`0x10`)/chill/preheat-overheat/reheat(`0x80`); `[1]` fireplace/underpressure/boosts/defrost/tf-stop; `[3]` external inputs/filter guard/emergency stop; `[4]` bit 5 (`0x20`) = slave panel connected; `[5]` live boost timer remaining (minutes); `[7..8]` alarms & failures; `[10..11]` afterheating values; `[12..13]` supply/extract virtual fan speeds; `[14]` unit status (`1`=Home, `2`=Boost); `[19]` bit 5 (`0x20`) = timed boost active, bit 6 (`0x40`) = preheating output. |
 
 ### Unit info & configuration
 

@@ -568,6 +568,8 @@ class MyApp:
             "filterGuardStatus": (data[3] & 0x10) > 0,
             "irFreezeProtectionStatus": (data[3] & 0x20) > 0,
             "emergencyStopState": (data[3] & 0x80) > 0,
+            "boostActive": (data[19] & 0x20) > 0 if len(data) > 19 else False,
+            "boostTimeRemaining": data[5],
             "reheatingFreezingAlarm": (data[7] & 0x01) > 0,
             "reheatingOverheatAlarm": (data[7] & 0x02) > 0,
             "irSensorFailure": (data[7] & 0x04) > 0,

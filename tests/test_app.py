@@ -152,6 +152,23 @@ def test_parse_msg73_states(app):
     assert app._published["supplyFanVirtualSpeed"] == 2
     assert app._published["extractFanVirtualSpeed"] == 2
     assert app._published["unitStatus"] == 1
+    assert app._published["boostActive"] is False
+    assert app._published["boostTimeRemaining"] == 0
+
+
+def test_parse_msg73_timed_boost(app):
+    # From test.log line 1144: timed boost 30 min (0x1E) active
+    pkt = _with_crc(
+        "CC 64 85 FD 0A 18 73 00 A0 00 00 14 00 21 1E 0A 00 00 00 "
+        "00 00 04 04 02 00 00 00 00 20 07"
+    )
+    app.handle_data(pkt)
+
+    assert app._published["boostActive"] is True
+    assert app._published["boostTimeRemaining"] == 30
+    assert app._published["supplyFanVirtualSpeed"] == 4
+    assert app._published["extractFanVirtualSpeed"] == 4
+    assert app._published["unitStatus"] == 2
 
 
 def test_parse_msg75(app):
