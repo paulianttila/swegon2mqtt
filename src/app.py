@@ -36,6 +36,7 @@ try:
         build_set_boost_frame,
         build_set_clock_frame,
         build_set_fan_speed_frame,
+        build_set_fireplace_frame,
         build_set_operating_mode_frame,
         build_token_release_frame,
         describe_control_frame,
@@ -58,12 +59,34 @@ except ImportError:
         build_set_boost_frame,
         build_set_clock_frame,
         build_set_fan_speed_frame,
+        build_set_fireplace_frame,
         build_set_operating_mode_frame,
         build_token_release_frame,
         describe_control_frame,
         format_frame_header,
         format_value,
     )
+
+
+TRUTHY_VALUES = {"true", "yes", "1", "on"}
+FALSY_VALUES = {"false", "no", "0", "off"}
+
+
+def parse_bool(value: Any) -> bool | None:
+    """Parse common truthy/falsy values into bool, or None if unrecognized."""
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().lower()
+    if normalized in TRUTHY_VALUES:
+        return True
+    if normalized in FALSY_VALUES:
+        return False
+    return None
+
+
+def is_truthy(value: Any) -> bool:
+    """Return True if value is a recognized truthy value, False otherwise."""
+    return parse_bool(value) is True
 
 
 @dataclass
@@ -173,26 +196,7 @@ class MyApp:
         self.udp_receiver = None
         self.udp_socket: socket.socket | None = None
         self.last_udp_addr: tuple[str, int] | None = None
-        self.enable_control = str(self.config.get("ENABLE_CONTROL", False)).lower() in {
-            "yes",
-            "true",
-            "1",
-        }
-        self.udp_send_host = str(self.config.get("UDP_SEND_HOST", "") or "")
-        self.udp_send_port = int(self.config.get("UDP_SEND_PORT", 0) or 0)
-        self.bus_address: int | None = None
-        self.last_token_time: float = 0.0
-        self.token_timeout_seconds: float = 5.0
-        self._control_lock = threading.Lock()
-        self.pending_fan_speed: int | None = None
-        self.pending_retries: int = 0
-        self.udp_socket: socket.socket | None = None
-        self.last_udp_addr: tuple[str, int] | None = None
-        self.enable_control = str(self.config.get("ENABLE_CONTROL", False)).lower() in {
-            "yes",
-            "true",
-            "1",
-        }
+        self.enable_control = is_truthy(self.config.get("ENABLE_CONTROL", False))
         self.udp_send_host = str(self.config.get("UDP_SEND_HOST", "") or "")
         self.udp_send_port = int(self.config.get("UDP_SEND_PORT", 0) or 0)
         self.bus_address: int | None = None
@@ -205,18 +209,12 @@ class MyApp:
         self.messagesForDiff = {}
         self.decodedForDiff: dict[str, dict[str, Any]] = {}
         self.latestValues: dict[str, Any] = {}
-        self.analyzer_mode = str(self.config["ANALYZER_MODE"]).lower() in {
-            "yes",
-            "true",
-            "1",
-        }
-        self.record_raw_data = str(
-            self.config.get("RECORD_RAW_DATA", False)
-        ).lower() in {"yes", "true", "1"}
+        self.analyzer_mode = is_truthy(self.config["ANALYZER_MODE"])
+        self.record_raw_data = is_truthy(self.config.get("RECORD_RAW_DATA", False))
         self.record_file = str(self.config.get("RECORD_FILE", "") or "")
-        self.record_changes_only = str(
+        self.record_changes_only = is_truthy(
             self.config.get("RECORD_CHANGES_ONLY", False)
-        ).lower() in {"yes", "true", "1"}
+        )
         self.record_max_bytes = int(
             self.config.get("RECORD_MAX_BYTES", 10 * 1024 * 1024)
         )
@@ -259,12 +257,13 @@ class MyApp:
         self.subscribe_to_mqtt_topic("setOperatingMode")
         self.subscribe_to_mqtt_topic("setBoost")
         self.subscribe_to_mqtt_topic("syncClock")
+        self.subscribe_to_mqtt_topic("activateFireplaceFunction")
 
     def mqtt_message_received(self, topic: str, message: str) -> None:
         if topic == "analyzerMode":
-            self.analyzer_mode = message.lower() in {"yes", "true", "1"}
+            self.analyzer_mode = is_truthy(message)
         elif topic == "recordRawData":
-            self.record_raw_data = message.lower() in {"yes", "true", "1"}
+            self.record_raw_data = is_truthy(message)
             if self.record_raw_data:
                 self._ensure_raw_recorder()
         elif topic == "setFanSpeed":
@@ -274,8 +273,10 @@ class MyApp:
         elif topic == "setBoost":
             self.request_set_boost(message)
         elif topic == "syncClock":
-            if str(message).strip().lower() in {"yes", "true", "1", "now"}:
+            if is_truthy(message) or str(message).strip().lower() == "now":
                 self.request_sync_clock()
+        elif topic == "activateFireplaceFunction":
+            self.request_activate_fireplace_function(message)
 
     def _enqueue_command(self, cmd: PendingCommand) -> None:
         with self._control_lock:
@@ -345,12 +346,11 @@ class MyApp:
                 "Ignoring setBoost='%s': ENABLE_CONTROL is False", message
             )
             return False
-        raw = str(message).strip().lower()
-        if raw in {"off", "false", "0"}:
+        if parse_bool(message) is False:
             minutes = 0
         else:
             try:
-                minutes = int(raw)
+                minutes = int(str(message).strip())
             except ValueError:
                 self.logger.warning("Invalid setBoost value: '%s'", message)
                 return False
@@ -385,6 +385,30 @@ class MyApp:
                 build_pdu=_build,
                 expected_msg_type=MsgType.SET_UNIT_CLOCK,
                 expected_flag_mask=0x0F,
+            )
+        )
+        return True
+
+    def request_activate_fireplace_function(self, message: str) -> bool:
+        if not self.enable_control:
+            self.logger.warning(
+                "Ignoring activateFireplaceFunction='%s': ENABLE_CONTROL is False",
+                message,
+            )
+            return False
+        enabled = parse_bool(message)
+        if enabled is None:
+            self.logger.warning(
+                "Invalid activateFireplaceFunction value: '%s'", message
+            )
+            return False
+
+        self._enqueue_command(
+            PendingCommand(
+                name=f"activateFireplaceFunction={'ON' if enabled else 'OFF'}",
+                build_pdu=lambda addr, e=enabled: build_set_fireplace_frame(addr, e),
+                expected_msg_type=MsgType.SET_FIREPLACE,
+                expected_flag_mask=0x10,
             )
         )
         return True

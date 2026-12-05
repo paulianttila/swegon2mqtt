@@ -51,6 +51,8 @@ class MsgType(IntEnum):
     MODE_FAN = 0x21
     SUPPLY_FAN_CURVE = 0x23
     EXTRACT_FAN_CURVE = 0x25
+    SET_FIREPLACE = 0x30
+    FIREPLACE_CONFIG = 0x31
     BOOST_CONFIG = 0x33
     CLOCK_CONFIG = 0x37
     SUMMER_COOLING = 0x3D
@@ -86,6 +88,11 @@ class ClockField(IntEnum):
     HOUR = 1
     MINUTE = 2
     SECOND = 3
+
+
+class FireplaceField(IntEnum):
+    DURATION = 0
+    ACTIVE = 4
 
 
 class Frame(NamedTuple):
@@ -268,6 +275,18 @@ def build_set_clock_frame(
     )
 
 
+def build_set_fireplace_frame(addr: int, enabled: bool) -> bytes:
+    return (
+        PduBuilder(
+            Ctrl.REQUEST, dst=Addr.UNIT, src=addr, msg_type=MsgType.SET_FIREPLACE
+        )
+        .with_bank(Bank.USER)
+        .with_payload_size(5)
+        .set_field(FireplaceField.ACTIVE, 0x02 if enabled else 0x01)
+        .build()
+    )
+
+
 WEEKDAY_NAMES = {
     0: "Mon",
     1: "Tue",
@@ -424,6 +443,18 @@ def describe_control_frame(frame: Frame) -> str:
                 f"{ctrl_name} ACK={ack} mode={format_mode(frame.payload[1])} "
                 f"fanSpeed={frame.payload[2] & 0x0F}"
             )
+
+    if frame.msg_type == MsgType.SET_FIREPLACE:
+        if frame.ctrl == Ctrl.REQUEST and len(frame.payload) >= 5:
+            if frame.flag & (1 << FireplaceField.ACTIVE):
+                state = "ON" if frame.payload[FireplaceField.ACTIVE] == 0x02 else "OFF"
+                return f"{ctrl_name} [FIREPLACE={state}]"
+        if frame.ctrl == Ctrl.RESPONSE and len(frame.payload) >= 1:
+            try:
+                ack = AckStatus(frame.payload[0]).name
+            except ValueError:
+                ack = f"0x{frame.payload[0]:02X}"
+            return f"{ctrl_name} ACK={ack}"
 
     if frame.msg_type == MsgType.SET_UNIT_CLOCK:
         if frame.ctrl == Ctrl.REQUEST and len(frame.payload) >= 4:

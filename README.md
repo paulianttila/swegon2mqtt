@@ -145,6 +145,7 @@ uv run src/app.py
 # Topic: <prefix>/setOperatingMode payload: away|home|boost (or 0|1|2)
 # Topic: <prefix>/setBoost         payload: minutes 1..240 (or 0|off to cancel)
 # Topic: <prefix>/syncClock        payload: true|yes|1|now (syncs to system clock)
+# Topic: <prefix>/activateFireplaceFunction payload: on|off (or true|false|1|0)
 
 # Run tests
 uv run pytest -v
@@ -241,6 +242,7 @@ t + 750 ms : (cycle repeats)
 | `0x23` / `0x25` | `0x08` | Yes | Supply / extract fan speed curve percentages for steps 1–5 (e.g. `32 3A 46 55 64` = 50, 58, 70, 85, 100%). |
 | `0x2B` / `0x2D` | `0x07` | No | Auxiliary fan speed percentages (e.g. boost/fireplace levels). |
 | `0x2E` / `0x2F` | `0x04` / `0x05` | No | DDC mode (`0x00` = disabled, `0x02` = enabled). |
+| `0x30` / `0x31` | `0x08` | Write (`0x30`) | Fireplace function (`0x30`, `BANK=0x00`, `FLAG=0x10`, `[4]`: `0x02`=ON, `0x01`=OFF). |
 | `0x32` / `0x33` | `0x0B` | Yes (`0x33`) | Boost configuration (`[1]`: `0x01` = disabled, `0x02` = enabled). |
 | `0x34`–`0x37` | `0x0B` | Yes (`0x37`) | Reheating and clock configuration (`0x36` `[2]`: `0x02` = clock enabled, `0x01` = disabled). |
 | `0x3D` | `0x0A` | Yes (`bank=0x01`) | Summer cooling parameters: `[1]` setpoint (°C), `[2]` outdoor limit (°C), `[3]` indoor limit (°C). |

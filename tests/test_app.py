@@ -20,6 +20,7 @@ from src.protocol import (
     build_set_boost_frame,
     build_set_clock_frame,
     build_set_fan_speed_frame,
+    build_set_fireplace_frame,
     build_set_operating_mode_frame,
     build_token_release_frame,
 )
@@ -584,4 +585,36 @@ def test_sync_clock_command_and_ack(app):
 
     # Unit ACKs 0x54 -> clears pending command
     app.handle_data(_with_crc("CC 64 85 02 0A 04 54 00 0F 01"))
+    assert len(app.pending_commands) == 0
+
+
+def test_set_fireplace_command_and_ack(app):
+    mock_sock = MagicMock()
+    app.enable_control = True
+    app.udp_socket = mock_sock
+    app.last_udp_addr = ("192.168.1.50", 9999)
+    app.bus_address = 0x02
+    app.last_token_time = 1e12
+
+    assert app.request_activate_fireplace_function("maybe") is False
+    assert app.request_activate_fireplace_function("on") is True
+    assert app.request_activate_fireplace_function("off") is True
+
+    # Matches takkatoimito.log line 371 (fireplace ON)
+    app.handle_data(_with_crc("CC 64 45 02 0A 03 A0 00 00"))
+    expected_on = build_set_fireplace_frame(0x02, True)
+    assert expected_on[:-2] == bytes.fromhex(
+        "CC 64 45 0A 02 08 30 00 10 00 00 00 00 02"
+    )
+    assert mock_sock.sendto.call_args_list[-1][0][0] == expected_on
+    app.handle_data(_with_crc("CC 64 85 02 0A 04 30 00 10 01"))
+
+    # Matches takkatoimito.log line 451 (fireplace OFF)
+    app.handle_data(_with_crc("CC 64 45 02 0A 03 A0 00 00"))
+    expected_off = build_set_fireplace_frame(0x02, False)
+    assert expected_off[:-2] == bytes.fromhex(
+        "CC 64 45 0A 02 08 30 00 10 00 00 00 00 01"
+    )
+    assert mock_sock.sendto.call_args_list[-1][0][0] == expected_off
+    app.handle_data(_with_crc("CC 64 85 02 0A 04 30 00 10 01"))
     assert len(app.pending_commands) == 0
